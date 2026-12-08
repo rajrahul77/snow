@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 SCHEMA = "ECOMMERCE_DEV.COST_ANALYTICS"
 CACHE_TTL = 600            # seconds; shared by every viewer of the app
 FAILURE_TTL = 60           # a failed source is retried after this many seconds
@@ -103,8 +103,31 @@ SERVICE_LABELS = {
 }
 
 
+def isna(v):
+    """True for None, NaN, NaT and pd.NA, without raising on arrays or odd types."""
+    try:
+        return v is None or bool(pd.isna(v))
+    except (TypeError, ValueError):
+        return False
+
+
+def txt(v, default=""):
+    return default if isna(v) else str(v)
+
+
+def numv(v, default=0.0):
+    try:
+        return default if isna(v) else float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def truthy(v):
+    return False if isna(v) else bool(v)
+
+
 def service_category(svc):
-    s = str(svc or "").upper()
+    s = txt(svc).upper()
     if s in ("WAREHOUSE_METERING", "WAREHOUSE_METERING_READER", "QUERY_ACCELERATION"):
         return "Compute"
     if s == "CLOUD_SERVICES":
@@ -119,7 +142,7 @@ def service_category(svc):
 
 
 def service_label(svc):
-    s = str(svc or "")
+    s = txt(svc)
     return SERVICE_LABELS.get(s.upper(), s.replace("_", " ").capitalize())
 
 
@@ -210,6 +233,14 @@ def _normalize(df):
     out.columns = [str(c).upper() for c in out.columns]
     for c in out.columns:
         s = out[c]
+        # Nullable pandas dtypes carry pd.NA, which raises in "x or y" and bool(x). Use None / NaN.
+        if isinstance(s.dtype, pd.StringDtype):
+            s = out[c] = s.astype(object).where(s.notna(), None)
+        elif pd.api.types.is_extension_array_dtype(s.dtype) and pd.api.types.is_numeric_dtype(s.dtype) \
+                and not pd.api.types.is_bool_dtype(s.dtype):
+            s = out[c] = s.astype("float64")
+        elif str(s.dtype) == "boolean":
+            s = out[c] = s.fillna(False).astype(bool)
         if s.dropna().empty:
             continue
         is_date = (c.endswith(("_DATE", "_TIME", "_ON", "_SLOT", "_START", "_SEEN", "_LOGIN", "_USED"))
@@ -222,7 +253,8 @@ def _normalize(df):
                 out[c] = parsed.dt.tz_localize(None)
             continue
         if c.endswith(IDENTIFIER_SUFFIXES) or c in TEXT_COLUMNS:
-            out[c] = s.astype("string").where(s.notna(), None).astype(object)
+            # object dtype with real None for missing values: pd.NA breaks "x or default" and bool(x)
+            out[c] = s.astype("string").astype(object).where(s.notna(), None)
             continue
         if s.dtype == object:
             num = pd.to_numeric(s, errors="coerce")
@@ -407,7 +439,7 @@ def _compact(v, digits=1):
 
 def money(credits, f=None, compact=True):
     f = f or Filters()
-    v = float(credits or 0)
+    v = numv(credits)
     if f.usd:
         v *= f.rate
         return "$" + (_compact(v) if compact else f"{v:,.2f}")
@@ -435,7 +467,7 @@ def delta_text(cur, prev, f):
         return None
     p = pct_change(cur, prev)
     if p is None:
-        return "No prior data" if (prev or 0) == 0 and (cur or 0) > 0 else None
+        return "No prior data" if numv(prev) == 0 and numv(cur) > 0 else None
     return f"{p:+.1f}% vs previous {f.label if f.label not in ('Custom',) else 'period'}"
 
 
@@ -1387,7 +1419,7 @@ SIZE_ORDER = ["X-SMALL", "SMALL", "MEDIUM", "LARGE", "X-LARGE", "2X-LARGE", "3X-
 
 
 def _smaller(size):
-    s = str(size or "").upper().replace("XSMALL", "X-SMALL").replace("XLARGE", "X-LARGE")
+    s = txt(size).upper().replace("XSMALL", "X-SMALL").replace("XLARGE", "X-LARGE")
     return SIZE_ORDER[SIZE_ORDER.index(s) - 1] if s in SIZE_ORDER and SIZE_ORDER.index(s) > 0 else None
 
 
@@ -1398,7 +1430,7 @@ def build_recommendations():
 
     def add(kind, area, title, entity, impact_cr, why, fix, confidence="Medium", effort="Low", note="", page=None):
         recs.append(dict(id=f"{kind}:{area}:{entity}:{title}", kind=kind, area=area, title=title, entity=entity,
-                         impact=float(impact_cr or 0), why=why, fix=fix, confidence=confidence, effort=effort,
+                         impact=numv(impact_cr), why=why, fix=fix, confidence=confidence, effort=effort,
                          note=note, page=page))
 
     wh30 = load("VW_WAREHOUSE_DAILY", start, end)
@@ -1463,14 +1495,14 @@ def build_recommendations():
     unused = load("VW_UNUSED_OBJECTS")
     if not unused.empty:
         for _, r in unused.sort_values("TOTAL_GB", ascending=False).iterrows():
-            gb = float(r.get("TOTAL_GB", 0) or 0)
+            gb = numv(r.get("TOTAL_GB"))
             usd = gb / 1024 * STORAGE_USD_PER_TB
             if gb < 10:
                 continue
             obj = str(r["OBJECT_NAME"])
             add("Savings", "Storage", f"Drop or archive {obj.split('.')[-1]}", obj, usd / max(f.rate, 0.01),
-                f"{gb:,.0f} GB with no reads in 90 days (last read {int(r.get('DAYS_SINCE_ACCESS', 0) or 0)} days ago). "
-                f"{float(r.get('FAILSAFE_GB', 0) or 0):,.0f} GB of it is fail-safe, which you pay for but cannot query.",
+                f"{gb:,.0f} GB with no reads in 90 days (last read {int(numv(r.get('DAYS_SINCE_ACCESS')))} days ago). "
+                f"{numv(r.get('FAILSAFE_GB')):,.0f} GB of it is fail-safe, which you pay for but cannot query.",
                 f"-- Confirm with the owner first; UNDROP works during time travel\nALTER TABLE {obj} SET DATA_RETENTION_TIME_IN_DAYS = 1;\nDROP TABLE {obj};",
                 confidence="Medium", note=f"Storage estimate uses ${STORAGE_USD_PER_TB:.0f} per TB-month. Fail-safe bytes leave after 7 days.",
                 page="Platform")
@@ -1494,7 +1526,7 @@ def build_recommendations():
                     f"{name} has no SUSPEND trigger, so a runaway workload can spend past its {r.get('CREDIT_QUOTA', 0):,.0f}-credit quota.",
                     f"ALTER RESOURCE MONITOR {sql_ident(name)} SET\n  TRIGGERS ON 80 PERCENT DO NOTIFY\n           ON 100 PERCENT DO SUSPEND\n           ON 110 PERCENT DO SUSPEND_IMMEDIATE;",
                     confidence="High", page="Budget & forecast")
-            if str(r.get("GUARDRAIL_TYPE")) == "BUDGET" and float(r.get("PCT_USED", 0) or 0) >= 90:
+            if str(r.get("GUARDRAIL_TYPE")) == "BUDGET" and numv(r.get("PCT_USED")) >= 90:
                 add("Risk", "Guardrails", f"Budget {name} is {r.get('PCT_USED'):.0f}% used", name, 0,
                     "The monthly budget is nearly spent.", "-- Review the top movers on the Overview page", confidence="High",
                     page="Budget & forecast")
@@ -1870,7 +1902,7 @@ def page_savings():
 # Warehouses — master/detail: scan every warehouse, open one.
 # -----------------------------------------------------------------------------
 def verdict(rec, idle_pct, unused):
-    s = str(rec or "").upper()
+    s = txt(rec).upper()
     if unused:
         return "Unused"
     if s.startswith("UPSIZE + MULTI"):
@@ -1973,6 +2005,7 @@ def page_warehouses():
             if ph.empty:
                 empty_for("VW_PEAK_HOURS")
             else:
+                ph = ph.dropna(subset=["DAY_OF_WEEK", "HOUR_OF_DAY"])
                 ph = ph.assign(DAY=ph["DAY_OF_WEEK"].astype(int).map(lambda d: DOW[d % 7]), HOUR=ph["HOUR_OF_DAY"].astype(int))
                 show(chart_heatmap(ph, "HOUR", "DAY", "AVG_CREDITS", "Hour of day (account time zone)", None,
                                    ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], height=210))
@@ -2471,7 +2504,7 @@ def _ai_views_tab(f):
     for n in names:
         purpose = script.get(n, ("", ""))[0]
         if not purpose and inv is not None and n in deployed:
-            purpose = str(inv.loc[inv["TABLE_NAME"].eq(n), "COMMENT"].iloc[0] or "")
+            purpose = txt(inv.loc[inv["TABLE_NAME"].eq(n), "COMMENT"].iloc[0])
         purpose = re.sub(r"^AI spend source layer\. ", "", purpose)
         state = "Sample data" if is_demo() else ("Deployed" if n in deployed else "Not deployed" if inv is not None else "Unknown")
         src = st_map.get(n, "")
@@ -2524,7 +2557,7 @@ def _ai_views_tab(f):
         if not status.empty and picked in set(status["TARGET_VIEW"]):
             s = status[status["TARGET_VIEW"].eq(picked)].iloc[0]
             if s["STATUS"] == "PLACEHOLDER":
-                st.caption(f"Placeholder since the last deploy: {str(s.get('MESSAGE') or '')[:300]}")
+                st.caption(f"Placeholder since the last deploy: {txt(s.get('MESSAGE'))[:300]}")
             else:
                 st.caption(f"Live from {s.get('SOURCE_USED')}.")
     section("Deploy or update the views")
@@ -2558,6 +2591,10 @@ def page_ai():
             _ai_views_tab(f)
         return
 
+    if not daily.empty:  # group-by keys must never be missing, or rows silently drop out of totals
+        dims = ["AI_PRODUCT", "COST_CLASS", "SERVICE_TYPE", "SURFACE", "USER_NAME", "DEPARTMENT", "USE_CASE",
+                "USE_CASE_SOURCE", "BUSINESS_UNIT"]
+        daily = daily.fillna({c: "(none)" for c in dims if c in daily.columns})
     cur = between(daily, "USAGE_DATE", f.start, f.end)
     prev = between(daily, "USAGE_DATE", f.pstart, f.pend)
     spend = cur[cur["COST_CLASS"].isin(SPEND_CLASSES)] if not cur.empty else cur
@@ -2632,8 +2669,8 @@ def _ai_alert_strip(f):
     if not an.empty:
         hit = an[an["IS_SPIKE"].fillna(False).astype(bool) | an["IS_NEW_SPEND"].fillna(False).astype(bool)].sort_values("EXCESS_CREDITS", ascending=False)
         for r in hit.head(2).itertuples(index=False):
-            kind = "Spike" if bool(r.IS_SPIKE) else "New spend"
-            x = f"{r.CREDITS / r.BASELINE_AVG:.1f}× its 28-day average" if r.BASELINE_AVG and r.BASELINE_AVG > 0 else "with no spend before"
+            kind = "Spike" if truthy(r.IS_SPIKE) else "New spend"
+            x = f"{r.CREDITS / r.BASELINE_AVG:.1f}× its 28-day average" if numv(r.BASELINE_AVG) > 0 else "with no spend before"
             items.append((kind, f"<b>{r.AI_PRODUCT}</b> {kind.lower()} on {pd.Timestamp(r.USAGE_DATE):%d %b}: "
                                   f"{money(r.CREDITS, f)}, {x}."))
     if not ru.empty:
@@ -2692,7 +2729,7 @@ def _ai_spend_tab(f, cur, spend, pspend):
         notes = []
         if num(ml, "ML_COMPUTE_CREDITS") > 0:
             notes.append(f"ML compute reported separately: {money(num(ml, 'ML_COMPUTE_CREDITS'), f)} "
-                         f"({', '.join(sorted(ml['AI_PRODUCT'].unique()))}).")
+                         f"({', '.join(sorted(ml['AI_PRODUCT'].dropna().astype(str).unique()))}).")
         if num(rest, "TOKENS") > 0:
             notes.append(f"Cortex REST API: {_compact(num(rest, 'TOKENS'))} tokens with no credits in the usage view "
                          f"(they show up in Bill check as the gap).")
@@ -2706,7 +2743,7 @@ def _ai_use_case_tab(f, spend, pspend):
         return
     g = spend.groupby("USE_CASE").agg(
         SPEND=("AI_CREDITS", "sum"), BU=("BUSINESS_UNIT", "first"), SOURCE=("USE_CASE_SOURCE", "first"),
-        PRODUCTS=("AI_PRODUCT", lambda s: ", ".join(sorted(s.dropna().unique()))),
+        PRODUCTS=("AI_PRODUCT", lambda s: ", ".join(sorted(s.dropna().astype(str).unique()))),
         REQUESTS=("REQUESTS", "sum"), QUERIES=("QUERIES", "sum"))
     people = _attributed(spend).groupby("USE_CASE")["USER_NAME"].nunique()
     g["PEOPLE"] = people.reindex(g.index).fillna(0)
@@ -2754,7 +2791,7 @@ def _ai_people_tab(f, spend, pspend):
             empty("No user-attributed AI spend", "Spend in this period came from services without a user, such as Cortex Search.")
         else:
             g = ua.groupby("USER_NAME").agg(DEPT=("DEPARTMENT", "first"), TYPE=("USER_TYPE", "first"), SPEND=("AI_CREDITS", "sum"),
-                                            PRODUCTS=("AI_PRODUCT", lambda s: ", ".join(sorted(s.dropna().unique()))),
+                                            PRODUCTS=("AI_PRODUCT", lambda s: ", ".join(sorted(s.dropna().astype(str).unique()))),
                                             REQUESTS=("REQUESTS", "sum"), DAYS=("USAGE_DATE", "nunique"))
             top_uc = ua.groupby(["USER_NAME", "USE_CASE"])["AI_CREDITS"].sum().reset_index().sort_values("AI_CREDITS").groupby("USER_NAME").tail(1)
             g["TOP_UC"] = top_uc.set_index("USER_NAME")["USE_CASE"].reindex(g.index)
@@ -2938,9 +2975,9 @@ def _ai_queries_tab(f):
         sel = []
     if sel:
         r = q.iloc[sel[0]]
-        md(st, f"<span class='ci-note'>Query <code>{r['QUERY_ID']}</code> · {r['WAREHOUSE_NAME']} ({r.get('WAREHOUSE_SIZE') or ''}) · "
-               f"{int(r.get('ROWS_PRODUCED') or 0):,} rows · {r.get('EXECUTION_STATUS') or ''}</span>")
-        st.code(str(r.get("QUERY_TEXT_PREVIEW") or ""), language="sql")
+        md(st, f"<span class='ci-note'>Query <code>{r['QUERY_ID']}</code> · {r['WAREHOUSE_NAME']} ({txt(r.get('WAREHOUSE_SIZE'))}) · "
+               f"{int(numv(r.get('ROWS_PRODUCED'))):,} rows · {txt(r.get('EXECUTION_STATUS'))}</span>")
+        st.code(txt(r.get("QUERY_TEXT_PREVIEW")), language="sql")
     else:
         st.caption("When the warehouse share is high, the AI call is cheap but the SQL around it is not: filter rows before calling the model.")
 
@@ -2956,8 +2993,11 @@ def _ai_alerts_tab(f):
         else:
             flagged = an[an["IS_SPIKE"].fillna(False).astype(bool) | an["IS_NEW_SPEND"].fillna(False).astype(bool)
                          | an["IS_DROP_TO_ZERO"].fillna(False).astype(bool)]
+            an = an.assign(AI_PRODUCT=an["AI_PRODUCT"].fillna("(none)"))
+            flagged = flagged.assign(AI_PRODUCT=flagged["AI_PRODUCT"].fillna("(none)"))
             prods = list(an.groupby("AI_PRODUCT")["CREDITS"].sum().sort_values(ascending=False).index)
             default = flagged.sort_values("USAGE_DATE")["AI_PRODUCT"].iloc[-1] if not flagged.empty else prods[0]
+            default = default if default in prods else prods[0]
             p = st.selectbox("Product", prods, index=prods.index(default), key="ai_an_prod", label_visibility="collapsed")
             x = an[an["AI_PRODUCT"].eq(p)].copy()
             x["V"], x["B"] = scale(x["CREDITS"], f), scale(x["BASELINE_AVG"], f)
