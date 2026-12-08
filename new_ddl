@@ -1,1 +1,2224 @@
 
+-- ============================================================================
+-- COST & PERFORMANCE INTELLIGENCE — COMPLETE DDL INVENTORY (new_views_ddl_list.sql)
+-- Target Schema : ECOMMERCE_DEV.COST_ANALYTICS
+-- Total Objects : 75 DDLs
+--   * 1 Database + 1 Schema + 2 Privilege Grants
+--   * 1 Tag (CORTEX_CODE_QUOTA_TAG)
+--   * 1 Internal Stage (STREAMLIT_STAGE)
+--   * 3 Authentication Policies (ATACCAMA_NO_MFA, POWERBI_NO_MFA, POWERBI_NO_MFA_POLICY)
+--   * 1 Forecast Table + Population DML (ML_SPEND_FORECAST)
+--   * 61 Actively Consumed Dashboard Views (VW_*)
+--   * 5 Registered / Supporting / Training Views (VW_*)
+--   * 1 Cortex Analyst Semantic View (SNOWFLAKE_USAGE_COST)
+--   * 1 Streamlit Application (COST_ANALYTICS_DASHBOARD)
+--
+-- Ordering: Topological dependency order (safe to execute top-to-bottom).
+-- ============================================================================
+
+-- ============================================================================
+-- SECTION 1: DATABASE, SCHEMA & REQUIRED PRIVILEGE GRANTS
+-- ============================================================================
+USE ROLE ACCOUNTADMIN;
+USE WAREHOUSE SNOWFLAKE_LEARNING_WH;
+
+CREATE DATABASE IF NOT EXISTS ECOMMERCE_DEV;
+CREATE SCHEMA IF NOT EXISTS ECOMMERCE_DEV.COST_ANALYTICS;
+
+USE DATABASE ECOMMERCE_DEV;
+USE SCHEMA COST_ANALYTICS;
+
+-- Grant access to SNOWFLAKE.ACCOUNT_USAGE / ORGANIZATION_USAGE & PyPI repo
+GRANT IMPORTED PRIVILEGES ON DATABASE SNOWFLAKE TO ROLE ACCOUNTADMIN;
+GRANT DATABASE ROLE SNOWFLAKE.PYPI_REPOSITORY_USER TO ROLE ACCOUNTADMIN;
+
+-- ============================================================================
+-- SECTION 2: TAG, INTERNAL STAGE & AUTHENTICATION POLICIES IN SCHEMA
+-- ============================================================================
+
+-- Tag: CORTEX_CODE_QUOTA_TAG
+create or replace tag ECOMMERCE_DEV.COST_ANALYTICS.CORTEX_CODE_QUOTA_TAG  allowed_values  'ENABLED' ;
+
+-- Stage: STREAMLIT_STAGE
+CREATE STAGE IF NOT EXISTS ECOMMERCE_DEV.COST_ANALYTICS.STREAMLIT_STAGE;
+
+-- Authentication Policy: ATACCAMA_NO_MFA
+create or replace authentication policy ECOMMERCE_DEV.COST_ANALYTICS.ATACCAMA_NO_MFA AUTHENTICATION_METHODS=('PASSWORD') CLIENT_TYPES=('DRIVERS') CLIENT_POLICY=() SECURITY_INTEGRATIONS=('ALL') MFA_ENROLLMENT=REQUIRED_PASSWORD_ONLY MFA_POLICY=(ENFORCE_MFA_ON_EXTERNAL_AUTHENTICATION='NONE',ALLOWED_METHODS=('ALL')) PAT_POLICY=(DEFAULT_EXPIRY_IN_DAYS=15,REQUIRE_ROLE_RESTRICTION_FOR_PERSON_USERS=false,NETWORK_POLICY_EVALUATION=ENFORCED_REQUIRED,REQUIRE_ROLE_RESTRICTION_FOR_SERVICE_USERS=true,MAX_EXPIRY_IN_DAYS=365,BLOCKED_ROLES_LIST=()) WORKLOAD_IDENTITY_POLICY=(ALLOWED_AWS_PARTITIONS=('ALL'),ALLOWED_OIDC_ISSUERS=('ALL'),ALLOWED_PROVIDERS=('ALL'),ALLOWED_AZURE_ISSUERS=('ALL'),ALLOWED_AWS_ACCOUNTS=('ALL')) COMMENT='No MFA for programmatic Ataccama connection' ;
+
+-- Authentication Policy: POWERBI_NO_MFA
+create or replace authentication policy ECOMMERCE_DEV.COST_ANALYTICS.POWERBI_NO_MFA AUTHENTICATION_METHODS=('PASSWORD') CLIENT_TYPES=('DRIVERS') CLIENT_POLICY=() SECURITY_INTEGRATIONS=('ALL') MFA_ENROLLMENT=REQUIRED_PASSWORD_ONLY MFA_POLICY=(ENFORCE_MFA_ON_EXTERNAL_AUTHENTICATION='NONE',ALLOWED_METHODS=('ALL')) PAT_POLICY=(DEFAULT_EXPIRY_IN_DAYS=15,REQUIRE_ROLE_RESTRICTION_FOR_PERSON_USERS=false,NETWORK_POLICY_EVALUATION=ENFORCED_REQUIRED,REQUIRE_ROLE_RESTRICTION_FOR_SERVICE_USERS=true,MAX_EXPIRY_IN_DAYS=365,BLOCKED_ROLES_LIST=()) WORKLOAD_IDENTITY_POLICY=(ALLOWED_AWS_PARTITIONS=('ALL'),ALLOWED_OIDC_ISSUERS=('ALL'),ALLOWED_PROVIDERS=('ALL'),ALLOWED_AZURE_ISSUERS=('ALL'),ALLOWED_AWS_ACCOUNTS=('ALL')) ;
+
+-- Authentication Policy: POWERBI_NO_MFA_POLICY
+create or replace authentication policy ECOMMERCE_DEV.COST_ANALYTICS.POWERBI_NO_MFA_POLICY AUTHENTICATION_METHODS=('PASSWORD') CLIENT_TYPES=('SNOWFLAKE_UI','DRIVERS') CLIENT_POLICY=() SECURITY_INTEGRATIONS=('ALL') MFA_ENROLLMENT=REQUIRED MFA_POLICY=(ENFORCE_MFA_ON_EXTERNAL_AUTHENTICATION='NONE',ALLOWED_METHODS=('ALL')) PAT_POLICY=(DEFAULT_EXPIRY_IN_DAYS=15,REQUIRE_ROLE_RESTRICTION_FOR_PERSON_USERS=false,NETWORK_POLICY_EVALUATION=ENFORCED_REQUIRED,REQUIRE_ROLE_RESTRICTION_FOR_SERVICE_USERS=true,MAX_EXPIRY_IN_DAYS=365,BLOCKED_ROLES_LIST=()) WORKLOAD_IDENTITY_POLICY=(ALLOWED_AWS_PARTITIONS=('ALL'),ALLOWED_OIDC_ISSUERS=('ALL'),ALLOWED_PROVIDERS=('ALL'),ALLOWED_AZURE_ISSUERS=('ALL'),ALLOWED_AWS_ACCOUNTS=('ALL')) ;
+
+-- ============================================================================
+-- SECTION 3: FORECAST TABLE & POPULATION QUERY (ML_SPEND_FORECAST)
+-- Consumed by: Plan -> Forecast (Predicted Spend, Confidence Bands, Horizon KPIs)
+-- ============================================================================
+
+create or replace TABLE ECOMMERCE_DEV.COST_ANALYTICS.ML_SPEND_FORECAST (
+	FORECAST_DATE TIMESTAMP_NTZ(9),
+	PREDICTED_CREDITS FLOAT,
+	OPTIMISTIC_SPEND FLOAT,
+	PESSIMISTIC_SPEND FLOAT
+);
+
+INSERT OVERWRITE INTO ECOMMERCE_DEV.COST_ANALYTICS.ML_SPEND_FORECAST (
+    FORECAST_DATE,
+    PREDICTED_CREDITS,
+    OPTIMISTIC_SPEND,
+    PESSIMISTIC_SPEND
+)
+SELECT
+    date::TIMESTAMP_NTZ AS forecast_date,
+    ROUND(AVG(forecasted_value), 3) AS predicted_credits,
+    ROUND(GREATEST(0, AVG(lower_bound)), 3) AS optimistic_spend,
+    ROUND(AVG(upper_bound), 3) AS pessimistic_spend
+FROM SNOWFLAKE.ACCOUNT_USAGE.ANOMALIES_DAILY
+WHERE date >= DATEADD(DAY, -90, CURRENT_DATE())
+GROUP BY date
+ORDER BY date;
+
+-- ============================================================================
+-- SECTION 4 & 5: ALL 66 ANALYTICAL VIEWS (ORDERED BY DOMAIN & DEPENDENCY)
+-- ============================================================================
+
+
+-- ----------------------------------------------------------------------------
+-- 4A. Executive Overview, Service Spend & Trends (4 Views)
+-- ----------------------------------------------------------------------------
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_COST_BY_SERVICE
+-- Consumed In: Overview (Primary) & AI / Cortex
+-- Metrics    : MTD spend to date, period-over-period delta %, month-end pace projection, 7-day pace, daily average credits, service share %
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_COST_BY_SERVICE(
+	SERVICE_TYPE,
+	USAGE_DATE,
+	TOTAL_CREDITS,
+	PCT_OF_DAILY_TOTAL
+) as
+SELECT
+    service_type,
+    DATE_TRUNC('day', start_time)::DATE AS usage_date,
+    ROUND(SUM(credits_used), 2) AS total_credits,
+    ROUND(SUM(credits_used) / SUM(SUM(credits_used)) OVER (PARTITION BY DATE_TRUNC('day', start_time)) * 100, 1) AS pct_of_daily_total
+FROM SNOWFLAKE.ACCOUNT_USAGE.METERING_HISTORY
+WHERE start_time >= DATEADD(DAY, -365, CURRENT_DATE())
+GROUP BY service_type, DATE_TRUNC('day', start_time);
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_COST_FORECAST
+-- Consumed In: Overview -> Advanced Analysis
+-- Metrics    : Actual daily credits, 7-day & 30-day rolling averages, projected monthly credits & USD
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_COST_FORECAST(
+	USAGE_DATE,
+	ACTUAL_CREDITS,
+	ROLLING_7D_AVG,
+	ROLLING_30D_AVG,
+	PROJECTED_MONTHLY_CREDITS,
+	PROJECTED_MONTHLY_USD
+) as
+WITH daily_total AS (
+    SELECT
+        DATE_TRUNC('day', start_time)::DATE AS usage_date,
+        SUM(credits_used) AS daily_credits
+    FROM SNOWFLAKE.ACCOUNT_USAGE.METERING_HISTORY
+    WHERE start_time >= DATEADD(DAY, -60, CURRENT_DATE())
+        AND start_time < CURRENT_DATE()
+    GROUP BY DATE_TRUNC('day', start_time)
+)
+SELECT
+    usage_date,
+    ROUND(daily_credits, 2) AS actual_credits,
+    ROUND(AVG(daily_credits) OVER (ORDER BY usage_date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW), 2) AS rolling_7d_avg,
+    ROUND(AVG(daily_credits) OVER (ORDER BY usage_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW), 2) AS rolling_30d_avg,
+    ROUND(AVG(daily_credits) OVER (ORDER BY usage_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW) * 30, 2) AS projected_monthly_credits,
+    ROUND(AVG(daily_credits) OVER (ORDER BY usage_date ROWS BETWEEN 29 PRECEDING AND CURRENT ROW) * 30 * 3.00, 2) AS projected_monthly_usd
+FROM daily_total;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_WEEKLY_TRENDS
+-- Consumed In: Overview -> Advanced Analysis
+-- Metrics    : Week-over-week credit trends by service type
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_WEEKLY_TRENDS(
+	WEEK_START,
+	SERVICE_TYPE,
+	CREDITS_USED
+) as
+SELECT
+    DATE_TRUNC('week', start_time)::DATE AS week_start,
+    service_type,
+    ROUND(SUM(credits_used), 2) AS credits_used
+FROM SNOWFLAKE.ACCOUNT_USAGE.METERING_HISTORY
+WHERE start_time >= DATEADD(DAY, -365, CURRENT_DATE())
+GROUP BY DATE_TRUNC('week', start_time), service_type;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_TOP_RESOURCES
+-- Consumed In: Overview -> Advanced Analysis & Platform -> Serverless
+-- Metrics    : Top credit-consuming resources across warehouses, SPCS pools, serverless tasks, native apps, and DMF
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_TOP_RESOURCES(
+	RESOURCE_TYPE,
+	RESOURCE_NAME,
+	TOTAL_CREDITS
+) as
+WITH warehouse_costs AS (
+    SELECT 'WAREHOUSE' AS resource_type, warehouse_name AS resource_name, ROUND(SUM(credits_used), 2) AS total_credits
+    FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY
+    WHERE start_time >= DATEADD('month', -1, CURRENT_DATE())
+    GROUP BY warehouse_name
+),
+compute_pool_costs AS (
+    SELECT 'COMPUTE_POOL' AS resource_type, compute_pool_name AS resource_name, ROUND(SUM(credits_used), 2) AS total_credits
+    FROM SNOWFLAKE.ACCOUNT_USAGE.SNOWPARK_CONTAINER_SERVICES_HISTORY
+    WHERE start_time >= DATEADD('month', -1, CURRENT_DATE())
+    GROUP BY compute_pool_name
+),
+serverless_task_costs AS (
+    SELECT 'SERVERLESS_TASK' AS resource_type, task_name AS resource_name, ROUND(SUM(credits_used), 2) AS total_credits
+    FROM SNOWFLAKE.ACCOUNT_USAGE.SERVERLESS_TASK_HISTORY
+    WHERE start_time >= DATEADD('month', -1, CURRENT_DATE())
+    GROUP BY task_name
+),
+native_app_costs AS (
+    SELECT 'NATIVE_APP' AS resource_type, application_name AS resource_name, ROUND(SUM(credits_used), 2) AS total_credits
+    FROM SNOWFLAKE.ACCOUNT_USAGE.APPLICATION_DAILY_USAGE_HISTORY
+    WHERE usage_date >= DATEADD('month', -1, CURRENT_DATE())
+    GROUP BY application_name
+),
+dmf_costs AS (
+    SELECT 'DATA_QUALITY_DMF' AS resource_type, COALESCE(table_name, 'ACCOUNT_DMF') AS resource_name, ROUND(SUM(credits_used), 2) AS total_credits
+    FROM SNOWFLAKE.ACCOUNT_USAGE.DATA_QUALITY_MONITORING_USAGE_HISTORY
+    WHERE start_time >= DATEADD('month', -1, CURRENT_DATE())
+    GROUP BY COALESCE(table_name, 'ACCOUNT_DMF')
+)
+SELECT * FROM warehouse_costs
+UNION ALL SELECT * FROM compute_pool_costs
+UNION ALL SELECT * FROM serverless_task_costs
+UNION ALL SELECT * FROM native_app_costs
+UNION ALL SELECT * FROM dmf_costs;
+
+
+-- ----------------------------------------------------------------------------
+-- 4B. Compute — Warehouses, Utilization, Idle Spend, Concurrency & Sizing (12 Views)
+-- ----------------------------------------------------------------------------
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_WAREHOUSE_DAILY
+-- Consumed In: Overview & Compute -> Warehouses & People -> Users
+-- Metrics    : Daily warehouse compute + cloud services credits, warehouse spend share & top drivers
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_WAREHOUSE_DAILY(
+	WAREHOUSE_NAME,
+	USAGE_DATE,
+	CREDITS_USED,
+	CREDITS_COMPUTE,
+	CREDITS_CLOUD_SERVICES
+) as
+SELECT
+    warehouse_name,
+    DATE_TRUNC('day', start_time)::DATE AS usage_date,
+    ROUND(SUM(credits_used), 2) AS credits_used,
+    ROUND(SUM(credits_used_compute), 2) AS credits_compute,
+    ROUND(SUM(credits_used_cloud_services), 2) AS credits_cloud_services
+FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY
+WHERE start_time >= DATEADD(DAY, -365, CURRENT_DATE())
+GROUP BY warehouse_name, DATE_TRUNC('day', start_time);
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_WAREHOUSE_UTILIZATION
+-- Consumed In: Compute -> Warehouses
+-- Metrics    : Active vs idle hours, daily utilization %, average credits per active hour
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_WAREHOUSE_UTILIZATION(
+	WAREHOUSE_NAME,
+	USAGE_DATE,
+	ACTIVE_HOURS,
+	IDLE_HOURS,
+	UTILIZATION_PCT,
+	DAILY_CREDITS,
+	AVG_CREDITS_PER_ACTIVE_HOUR
+) as
+WITH hourly AS (
+    SELECT
+        warehouse_name,
+        DATE_TRUNC('hour', start_time) AS hour_slot,
+        SUM(credits_used) AS credits,
+        SUM(credits_used_compute) AS compute_credits,
+        SUM(credits_used_cloud_services) AS cloud_credits
+    FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY
+    WHERE start_time >= DATEADD(DAY, -365, CURRENT_DATE())
+    GROUP BY warehouse_name, DATE_TRUNC('hour', start_time)
+)
+SELECT
+    warehouse_name,
+    DATE_TRUNC('day', hour_slot)::DATE AS usage_date,
+    COUNT(*) AS active_hours,
+    24 - COUNT(*) AS idle_hours,
+    ROUND(COUNT(*) / 24.0 * 100, 1) AS utilization_pct,
+    ROUND(SUM(credits), 2) AS daily_credits,
+    ROUND(AVG(credits), 4) AS avg_credits_per_active_hour
+FROM hourly
+GROUP BY warehouse_name, DATE_TRUNC('day', hour_slot);
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_IDLE_COMPUTE
+-- Consumed In: Overview & Compute -> Warehouses
+-- Metrics    : Compute credits vs query-attributed credits, unattributed/idle residual credits & idle %
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_IDLE_COMPUTE(
+	USAGE_DATE,
+	WAREHOUSE_NAME,
+	COMPUTE_CREDITS,
+	QUERY_CREDITS,
+	IDLE_CREDITS,
+	IDLE_PCT,
+	CLOUD_SERVICES_CREDITS
+) as
+SELECT
+    DATE_TRUNC('day', start_time)::DATE AS usage_date,
+    warehouse_name,
+    ROUND(SUM(credits_used_compute), 4) AS compute_credits,
+    ROUND(SUM(COALESCE(credits_attributed_compute_queries, 0)), 4) AS query_credits,
+    ROUND(SUM(credits_used_compute) - SUM(COALESCE(credits_attributed_compute_queries, 0)), 4) AS idle_credits,
+    ROUND(100 * (SUM(credits_used_compute) - SUM(COALESCE(credits_attributed_compute_queries, 0)))
+        / NULLIF(SUM(credits_used_compute), 0), 1) AS idle_pct,
+    ROUND(SUM(credits_used_cloud_services), 4) AS cloud_services_credits
+FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY
+WHERE start_time >= DATEADD(DAY, -365, CURRENT_TIMESTAMP())
+GROUP BY 1, 2;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_WAREHOUSE_MOM
+-- Consumed In: Compute -> Warehouses
+-- Metrics    : Month-over-month warehouse credit comparison and % change
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_WAREHOUSE_MOM(
+	WAREHOUSE_NAME,
+	MONTH,
+	CREDITS,
+	PREV_MONTH_CREDITS,
+	CHANGE
+) as
+WITH monthly AS (
+    SELECT warehouse_name, DATE_TRUNC('month', start_time) AS month, SUM(credits_used) AS credits
+    FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY
+    WHERE start_time >= DATEADD('month', -3, CURRENT_DATE())
+    GROUP BY warehouse_name, DATE_TRUNC('month', start_time)
+)
+SELECT
+    warehouse_name,
+    month,
+    ROUND(credits, 2) AS credits,
+    ROUND(LAG(credits) OVER (PARTITION BY warehouse_name ORDER BY month), 2) AS prev_month_credits,
+    ROUND(credits - COALESCE(LAG(credits) OVER (PARTITION BY warehouse_name ORDER BY month), 0), 2) AS change
+FROM monthly;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_WAREHOUSE_EVENTS
+-- Consumed In: Compute -> Warehouses
+-- Metrics    : 90-day warehouse lifecycle events (resume, suspend, resize counts & reasons)
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_WAREHOUSE_EVENTS(
+	USAGE_DATE,
+	WAREHOUSE_NAME,
+	EVENT_NAME,
+	EVENT_REASON,
+	EVENT_COUNT
+) as
+SELECT
+    DATE_TRUNC('day', timestamp)::DATE AS usage_date,
+    warehouse_name,
+    event_name,
+    event_reason,
+    COUNT(*) AS event_count
+FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_EVENTS_HISTORY
+WHERE timestamp >= DATEADD(DAY, -365, CURRENT_TIMESTAMP())
+GROUP BY 1, 2, 3, 4;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_WASTE_SCORE
+-- Consumed In: Overview -> Advanced, Compute -> Efficiency & Plan -> Actions
+-- Metrics    : 14-day warehouse efficiency score (0-100), utilization %, cache miss %, full scan %, spill %, queue %
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_WASTE_SCORE(
+	WAREHOUSE_NAME,
+	TOTAL_QUERIES,
+	CREDITS_14D,
+	UTILIZATION_PCT,
+	CACHE_MISS_PCT,
+	FULL_SCAN_PCT,
+	SPILL_PCT,
+	QUEUE_PCT,
+	EFFICIENCY_SCORE
+) as
+WITH warehouse_metrics AS (
+    SELECT 
+        q.warehouse_name,
+        COUNT(*) AS total_queries,
+        ROUND(AVG(CASE WHEN q.bytes_scanned = 0 AND q.partitions_total > 0 THEN 0 ELSE 1 END) * 100, 1) AS cache_miss_pct,
+        ROUND(SUM(CASE WHEN q.partitions_scanned >= q.partitions_total * 0.9 AND q.partitions_total > 10 THEN 1 ELSE 0 END)::FLOAT / NULLIF(COUNT(*), 0) * 100, 1) AS full_scan_pct,
+        ROUND(SUM(CASE WHEN q.bytes_spilled_to_local_storage > 0 OR q.bytes_spilled_to_remote_storage > 0 THEN 1 ELSE 0 END)::FLOAT / NULLIF(COUNT(*), 0) * 100, 1) AS spill_pct,
+        ROUND(SUM(CASE WHEN q.queued_overload_time > 0 THEN 1 ELSE 0 END)::FLOAT / NULLIF(COUNT(*), 0) * 100, 1) AS queue_pct
+    FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY q
+    WHERE q.start_time >= DATEADD(DAY, -14, CURRENT_DATE())
+        AND q.warehouse_name IS NOT NULL
+        AND q.execution_status = 'SUCCESS'
+    GROUP BY q.warehouse_name
+),
+utilization AS (
+    SELECT warehouse_name,
+        ROUND(SUM(credits_used), 2) AS credits_14d,
+        COUNT(DISTINCT DATE_TRUNC('hour', start_time)) AS active_hours,
+        ROUND(COUNT(DISTINCT DATE_TRUNC('hour', start_time))::FLOAT / (14*24) * 100, 1) AS active_hour_pct
+    FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY
+    WHERE start_time >= DATEADD(DAY, -14, CURRENT_DATE())
+    GROUP BY warehouse_name
+)
+SELECT 
+    w.warehouse_name,
+    w.total_queries,
+    u.credits_14d,
+    u.active_hour_pct AS utilization_pct,
+    w.cache_miss_pct,
+    w.full_scan_pct,
+    w.spill_pct,
+    w.queue_pct,
+    ROUND(GREATEST(0, 100 - (
+        w.full_scan_pct * 0.3 +
+        w.spill_pct * 0.25 +
+        w.queue_pct * 0.2 +
+        (100 - u.active_hour_pct) * 0.15 +
+        w.cache_miss_pct * 0.1
+    )), 0) AS efficiency_score
+FROM warehouse_metrics w
+JOIN utilization u ON w.warehouse_name = u.warehouse_name;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_CONCURRENCY
+-- Consumed In: Compute -> Concurrency & Rightsizing
+-- Metrics    : Hourly query volume, concurrent unique users, average runtime, queued query count
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_CONCURRENCY(
+	HOUR_SLOT,
+	WAREHOUSE_NAME,
+	QUERIES_IN_HOUR,
+	UNIQUE_USERS,
+	AVG_QUERY_SEC,
+	QUEUED_COUNT
+) as
+SELECT
+    DATE_TRUNC('hour', start_time) AS hour_slot,
+    warehouse_name,
+    COUNT(*) AS queries_in_hour,
+    COUNT(DISTINCT user_name) AS unique_users,
+    ROUND(AVG(total_elapsed_time) / 1000, 2) AS avg_query_sec,
+    SUM(CASE WHEN queued_overload_time > 0 THEN 1 ELSE 0 END) AS queued_count
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+WHERE start_time >= DATEADD(DAY, -14, CURRENT_DATE())
+    AND warehouse_name IS NOT NULL
+GROUP BY DATE_TRUNC('hour', start_time), warehouse_name;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_PEAK_HOURS
+-- Consumed In: Compute -> Concurrency & Rightsizing
+-- Metrics    : Hour-of-day x day-of-week heatmap of average and peak warehouse credits
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_PEAK_HOURS(
+	WAREHOUSE_NAME,
+	HOUR_OF_DAY,
+	DAY_OF_WEEK,
+	AVG_CREDITS,
+	PEAK_CREDITS,
+	SAMPLE_COUNT
+) as
+SELECT
+    warehouse_name,
+    EXTRACT(HOUR FROM start_time) AS hour_of_day,
+    EXTRACT(DOW FROM start_time) AS day_of_week,
+    ROUND(AVG(credits_used), 4) AS avg_credits,
+    ROUND(MAX(credits_used), 4) AS peak_credits,
+    COUNT(*) AS sample_count
+FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY
+WHERE start_time >= DATEADD(DAY, -30, CURRENT_DATE())
+GROUP BY warehouse_name, EXTRACT(HOUR FROM start_time), EXTRACT(DOW FROM start_time);
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_WAREHOUSE_SIZING
+-- Consumed In: Compute -> Concurrency & Rightsizing
+-- Metrics    : Avg & P95 query duration, remote spill TB, % queued, and upsize/downsize/MCW recommendation
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_WAREHOUSE_SIZING(
+	WAREHOUSE_NAME,
+	TOTAL_QUERIES,
+	AVG_DURATION_SEC,
+	P95_DURATION_SEC,
+	REMOTE_SPILL_TB,
+	PCT_QUEUED,
+	RECOMMENDATION
+) as
+SELECT
+    warehouse_name,
+    COUNT(DISTINCT query_id) AS total_queries,
+    ROUND(AVG(total_elapsed_time)/1000, 2) AS avg_duration_sec,
+    ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY total_elapsed_time)/1000, 2) AS p95_duration_sec,
+    ROUND(SUM(bytes_spilled_to_remote_storage)/POW(1024,4), 4) AS remote_spill_tb,
+    ROUND(AVG(CASE WHEN queued_overload_time > 0 THEN 1.0 ELSE 0 END)*100, 1) AS pct_queued,
+    CASE
+        WHEN SUM(bytes_spilled_to_remote_storage) > 0 AND AVG(CASE WHEN queued_overload_time > 0 THEN 1.0 ELSE 0 END) > 0.10
+            THEN 'UPSIZE + MULTI-CLUSTER: Remote spilling & high queueing'
+        WHEN SUM(bytes_spilled_to_remote_storage) > 0
+            THEN 'UPSIZE (Scale Up): Remote spilling detected — do not just add clusters'
+        WHEN AVG(CASE WHEN queued_overload_time > 0 THEN 1.0 ELSE 0 END) > 0.10
+            THEN 'SCALE OUT (Multi-Cluster): High concurrency queueing — do not upsize warehouse size'
+        WHEN AVG(total_elapsed_time) < 1000 AND COUNT(*) < 100
+            THEN 'DOWNSIZE / REDUCE AUTO-SUSPEND: Light usage'
+        ELSE 'OK'
+    END AS recommendation
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+WHERE start_time >= DATEADD(DAY, -14, CURRENT_DATE())
+    AND warehouse_name IS NOT NULL
+GROUP BY warehouse_name;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_WAREHOUSE_SIZING_BASELINE
+-- Consumed In: Compute -> Concurrency & Rightsizing
+-- Metrics    : 30-day warehouse P50/P95 latency, local/remote spill GB, active days, credits/day baseline
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_WAREHOUSE_SIZING_BASELINE(
+	WAREHOUSE_NAME,
+	WAREHOUSE_SIZE,
+	TOTAL_QUERIES,
+	AVG_DURATION_SEC,
+	P50_DURATION_SEC,
+	P95_DURATION_SEC,
+	LOCAL_SPILL_GB,
+	REMOTE_SPILL_GB,
+	PCT_QUEUED,
+	CLOUD_CREDITS,
+	ACTIVE_DAYS,
+	CREDITS_PER_DAY
+) as
+SELECT
+    warehouse_name,
+    warehouse_size,
+    COUNT(*) AS total_queries,
+    ROUND(AVG(total_elapsed_time)/1000, 2) AS avg_duration_sec,
+    ROUND(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY total_elapsed_time)/1000, 2) AS p50_duration_sec,
+    ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY total_elapsed_time)/1000, 2) AS p95_duration_sec,
+    ROUND(SUM(bytes_spilled_to_local_storage)/POW(1024,3), 2) AS local_spill_gb,
+    ROUND(SUM(bytes_spilled_to_remote_storage)/POW(1024,3), 2) AS remote_spill_gb,
+    ROUND(AVG(CASE WHEN queued_overload_time > 0 THEN 1.0 ELSE 0 END)*100, 1) AS pct_queued,
+    ROUND(SUM(credits_used_cloud_services), 2) AS cloud_credits,
+    COUNT(DISTINCT DATE_TRUNC('day', start_time)::DATE) AS active_days,
+    ROUND(SUM(credits_used_cloud_services) / NULLIF(COUNT(DISTINCT DATE_TRUNC('day', start_time)::DATE), 0), 4) AS credits_per_day
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+WHERE start_time >= DATEADD(DAY, -30, CURRENT_DATE())
+    AND warehouse_name IS NOT NULL
+GROUP BY warehouse_name, warehouse_size;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_WAREHOUSE_CONTENTION_ADVISOR
+-- Consumed In: Compute -> Concurrency & Rightsizing
+-- Metrics    : Avg running queries, queued load, provisioning wait, lock contention, DO / DO NOT rightsizing action
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_WAREHOUSE_CONTENTION_ADVISOR(
+	WAREHOUSE_NAME,
+	USAGE_DATE,
+	AVG_RUNNING_QUERIES,
+	AVG_QUEUED_LOAD,
+	AVG_QUEUED_PROVISIONING,
+	AVG_BLOCKED_ON_LOCKS,
+	ACTION_RECOMMENDATION
+) as
+SELECT
+    warehouse_name,
+    DATE_TRUNC('day', start_time)::DATE AS usage_date,
+    ROUND(AVG(avg_running), 3) AS avg_running_queries,
+    ROUND(AVG(avg_queued_load), 3) AS avg_queued_load,
+    ROUND(AVG(avg_queued_provisioning), 3) AS avg_queued_provisioning,
+    ROUND(AVG(avg_blocked), 3) AS avg_blocked_on_locks,
+    CASE
+        WHEN AVG(avg_blocked) > 0.05
+            THEN 'DO NOT upsize warehouse — queries are blocked on transaction locks, not compute'
+        WHEN AVG(avg_queued_load) > 0.20
+            THEN 'DO scale out (Multi-Cluster) — high concurrency queue'
+        WHEN AVG(avg_running) < 0.15
+            THEN 'DO reduce auto-suspend or consolidate workloads — low active concurrency'
+        ELSE 'OK — balanced concurrency load'
+    END AS action_recommendation
+FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_LOAD_HISTORY
+WHERE start_time >= DATEADD(DAY, -30, CURRENT_DATE())
+GROUP BY warehouse_name, DATE_TRUNC('day', start_time);
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_ACTIVE_RESOURCES
+-- Consumed In: Compute -> Concurrency & Rightsizing
+-- Metrics    : 7-day active vs dormant warehouse status, hours since last query, suspension candidates
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_ACTIVE_RESOURCES(
+	RESOURCE_NAME,
+	RESOURCE_TYPE,
+	CREDITS_7D,
+	QUERIES_7D,
+	LAST_USED,
+	LAST_QUERY_TIME,
+	HOURS_SINCE_LAST_USE,
+	STATUS_RECOMMENDATION
+) as
+WITH wh_usage AS (
+    SELECT warehouse_name,
+        MAX(end_time) AS last_used,
+        ROUND(SUM(credits_used), 4) AS credits_7d
+    FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY
+    WHERE start_time >= DATEADD(DAY, -7, CURRENT_DATE())
+    GROUP BY warehouse_name
+),
+wh_queries AS (
+    SELECT warehouse_name,
+        COUNT(*) AS queries_7d,
+        MAX(start_time) AS last_query_time
+    FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+    WHERE start_time >= DATEADD(DAY, -7, CURRENT_DATE())
+        AND warehouse_name IS NOT NULL
+    GROUP BY warehouse_name
+)
+SELECT 
+    u.warehouse_name AS resource_name,
+    'WAREHOUSE' AS resource_type,
+    u.credits_7d,
+    COALESCE(q.queries_7d, 0) AS queries_7d,
+    u.last_used,
+    q.last_query_time,
+    DATEDIFF('hour', COALESCE(q.last_query_time, u.last_used), CURRENT_TIMESTAMP()) AS hours_since_last_use,
+    CASE 
+        WHEN COALESCE(q.queries_7d, 0) = 0 THEN 'UNUSED - Candidate for suspension'
+        WHEN DATEDIFF('hour', q.last_query_time, CURRENT_TIMESTAMP()) > 48 THEN 'IDLE 48h+ - Review needed'
+        ELSE 'ACTIVE'
+    END AS status_recommendation
+FROM wh_usage u
+LEFT JOIN wh_queries q ON u.warehouse_name = q.warehouse_name;
+
+
+-- ----------------------------------------------------------------------------
+-- 4C. People — User Attribution, Expensive Queries, Chargeback & Identity (10 Views)
+-- ----------------------------------------------------------------------------
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_USER_COSTS
+-- Consumed In: People -> Who Ran the Queries
+-- Metrics    : Per-user daily query count, compute credits, QAS credits, and total attributed credits
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_USER_COSTS(
+	USER_NAME,
+	USAGE_DATE,
+	QUERY_COUNT,
+	COMPUTE_CREDITS,
+	QAS_CREDITS,
+	TOTAL_CREDITS
+) as
+SELECT
+    user_name,
+    DATE_TRUNC('day', start_time)::DATE AS usage_date,
+    COUNT(DISTINCT query_id) AS query_count,
+    ROUND(SUM(credits_attributed_compute), 4) AS compute_credits,
+    ROUND(SUM(COALESCE(credits_used_query_acceleration, 0)), 4) AS qas_credits,
+    ROUND(SUM(credits_attributed_compute + COALESCE(credits_used_query_acceleration, 0)), 4) AS total_credits
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_ATTRIBUTION_HISTORY
+WHERE start_time >= DATEADD(DAY, -365, CURRENT_DATE())
+GROUP BY user_name, DATE_TRUNC('day', start_time);
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_USER_WASTE_SCORE
+-- Consumed In: Compute -> Efficiency Scorecard
+-- Metrics    : Per-user query efficiency score (0-100), full scan %, spill %, failure %, 14d credits
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_USER_WASTE_SCORE(
+	USER_NAME,
+	TOTAL_QUERIES,
+	FULL_SCAN_PCT,
+	SPILL_PCT,
+	FAILURE_PCT,
+	CREDITS_USED,
+	EFFICIENCY_SCORE
+) as
+WITH user_metrics AS (
+    SELECT 
+        q.user_name,
+        COUNT(*) AS total_queries,
+        ROUND(SUM(CASE WHEN q.partitions_scanned >= q.partitions_total * 0.9 AND q.partitions_total > 10 THEN 1 ELSE 0 END)::FLOAT / NULLIF(COUNT(*), 0) * 100, 1) AS full_scan_pct,
+        ROUND(SUM(CASE WHEN q.bytes_spilled_to_remote_storage > 0 THEN 1 ELSE 0 END)::FLOAT / NULLIF(COUNT(*), 0) * 100, 1) AS spill_pct,
+        ROUND(SUM(CASE WHEN q.execution_status != 'SUCCESS' THEN 1 ELSE 0 END)::FLOAT / NULLIF(COUNT(*), 0) * 100, 1) AS failure_pct,
+        ROUND(SUM(COALESCE(qa.credits_attributed_compute, 0) + COALESCE(q.credits_used_cloud_services, 0)), 4) AS credits_used
+    FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY q
+    LEFT JOIN SNOWFLAKE.ACCOUNT_USAGE.QUERY_ATTRIBUTION_HISTORY qa
+        ON qa.query_id = q.query_id
+    WHERE q.start_time >= DATEADD(DAY, -14, CURRENT_DATE())
+        AND q.user_name IS NOT NULL
+        AND q.warehouse_name IS NOT NULL
+    GROUP BY q.user_name
+    HAVING COUNT(*) >= 5
+)
+SELECT *,
+    ROUND(GREATEST(0, 100 - (
+        full_scan_pct * 0.35 +
+        spill_pct * 0.3 +
+        failure_pct * 0.35
+    )), 0) AS efficiency_score
+FROM user_metrics;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_TOP_EXPENSIVE_QUERIES
+-- Consumed In: People -> Largest Individual Statements
+-- Metrics    : Top 100 costliest SQL statements with snippet, runtime, GB scanned, warehouse size, estimated credits
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_TOP_EXPENSIVE_QUERIES(
+	QUERY_DATE,
+	USER_NAME,
+	WAREHOUSE_NAME,
+	WAREHOUSE_SIZE,
+	QUERY_TYPE,
+	EXECUTION_STATUS,
+	QUERY_SNIPPET,
+	ELAPSED_SECONDS,
+	GB_SCANNED,
+	ESTIMATED_CREDITS,
+	QUERY_ID
+) as
+SELECT
+    START_TIME::DATE                                          AS QUERY_DATE,
+    USER_NAME,
+    WAREHOUSE_NAME,
+    WAREHOUSE_SIZE,
+    QUERY_TYPE,
+    EXECUTION_STATUS,
+    LEFT(QUERY_TEXT, 300)                                     AS QUERY_SNIPPET,
+    ROUND(TOTAL_ELAPSED_TIME / 1000.0, 2)                     AS ELAPSED_SECONDS,
+    ROUND(BYTES_SCANNED / POWER(1024, 3), 3)                  AS GB_SCANNED,
+    ROUND(
+        (TOTAL_ELAPSED_TIME / 1000.0 / 3600.0)
+        * CASE UPPER(COALESCE(WAREHOUSE_SIZE, 'X-SMALL'))
+            WHEN 'X-SMALL' THEN 1 WHEN 'SMALL' THEN 2 WHEN 'MEDIUM' THEN 4
+            WHEN 'LARGE' THEN 8 WHEN 'X-LARGE' THEN 16 WHEN '2X-LARGE' THEN 32
+            WHEN '3X-LARGE' THEN 64 WHEN '4X-LARGE' THEN 128 ELSE 1
+          END, 6
+    )                                                         AS ESTIMATED_CREDITS,
+    QUERY_ID
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+WHERE START_TIME >= DATE_TRUNC('month', CURRENT_DATE())
+  AND WAREHOUSE_NAME IS NOT NULL
+  AND TOTAL_ELAPSED_TIME > 0
+ORDER BY ESTIMATED_CREDITS DESC
+LIMIT 500;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_EXPENSIVE_QUERY_PATTERNS
+-- Consumed In: People -> Recurring Query Signatures
+-- Metrics    : Top 100 parameterized query hashes by total & average credits per execution
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_EXPENSIVE_QUERY_PATTERNS(
+	QUERY_PARAMETERIZED_HASH,
+	WAREHOUSE_NAME,
+	SAMPLE_USER,
+	EXECUTION_COUNT,
+	TOTAL_CREDITS,
+	AVG_CREDITS_PER_EXEC,
+	EXAMPLE_QUERY_ID
+) as
+SELECT
+    query_parameterized_hash,
+    ANY_VALUE(warehouse_name) AS warehouse_name,
+    ANY_VALUE(user_name) AS sample_user,
+    COUNT(query_id) AS execution_count,
+    ROUND(SUM(credits_attributed_compute), 2) AS total_credits,
+    ROUND(AVG(credits_attributed_compute), 4) AS avg_credits_per_exec,
+    ANY_VALUE(query_id) AS example_query_id
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_ATTRIBUTION_HISTORY
+WHERE start_time >= DATEADD(DAY, -30, CURRENT_DATE())
+    AND query_parameterized_hash IS NOT NULL
+GROUP BY query_parameterized_hash
+HAVING total_credits > 0;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_CHARGEBACK
+-- Consumed In: People -> Chargeback & Invoice
+-- Metrics    : Tag-based credit attribution by COST_CENTER, PROJECT, and ENVIRONMENT (with UNTAGGED fallback)
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_CHARGEBACK(
+	USAGE_DATE,
+	WAREHOUSE_NAME,
+	COST_CENTER,
+	PROJECT,
+	ENVIRONMENT,
+	CREDITS_USED
+) as
+WITH tags AS (
+    SELECT
+        object_name AS warehouse_name,
+        tag_name,
+        tag_value
+    FROM SNOWFLAKE.ACCOUNT_USAGE.TAG_REFERENCES
+    WHERE domain = 'WAREHOUSE'
+      AND UPPER(tag_name) IN ('COST_CENTER', 'TEAM', 'PROJECT', 'DEPARTMENT', 'ENVIRONMENT', 'OWNER')
+)
+SELECT
+    DATE_TRUNC('day', w.start_time)::DATE AS usage_date,
+    w.warehouse_name,
+    COALESCE(MAX(IFF(UPPER(t.tag_name) IN ('COST_CENTER', 'DEPARTMENT', 'TEAM'), t.tag_value, NULL)), 'UNTAGGED') AS cost_center,
+    COALESCE(MAX(IFF(UPPER(t.tag_name) = 'PROJECT', t.tag_value, NULL)), 'UNTAGGED') AS project,
+    COALESCE(MAX(IFF(UPPER(t.tag_name) = 'ENVIRONMENT', t.tag_value, NULL)), 'UNTAGGED') AS environment,
+    ROUND(SUM(w.credits_used), 4) AS credits_used
+FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY w
+LEFT JOIN tags t ON t.warehouse_name = w.warehouse_name
+WHERE w.start_time >= DATEADD(DAY, -365, CURRENT_TIMESTAMP())
+GROUP BY 1, 2;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_BILLED_VS_USED
+-- Consumed In: People -> Chargeback & Invoice
+-- Metrics    : Daily compute + cloud services credits used vs 10% cloud services adjustment & net billed credits
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_BILLED_VS_USED(
+	USAGE_DATE,
+	SERVICE_TYPE,
+	COMPUTE_CREDITS,
+	CLOUD_SERVICES_CREDITS,
+	CREDITS_USED,
+	CLOUD_SERVICES_ADJUSTMENT,
+	CREDITS_BILLED
+) as
+SELECT
+    usage_date,
+    service_type,
+    ROUND(SUM(credits_used_compute), 4) AS compute_credits,
+    ROUND(SUM(credits_used_cloud_services), 4) AS cloud_services_credits,
+    ROUND(SUM(credits_used), 4) AS credits_used,
+    ROUND(SUM(COALESCE(credits_adjustment_cloud_services, 0)), 4) AS cloud_services_adjustment,
+    ROUND(SUM(credits_used) + SUM(COALESCE(credits_adjustment_cloud_services, 0)), 4) AS credits_billed
+FROM SNOWFLAKE.ACCOUNT_USAGE.METERING_DAILY_HISTORY
+WHERE usage_date >= DATEADD(DAY, -365, CURRENT_DATE())
+GROUP BY 1, 2;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_IDLE_USERS
+-- Consumed In: People -> Identity & Access
+-- Metrics    : Dormant user inventory (NEVER_LOGGED_IN, INACTIVE_90D, INACTIVE_30D, IDLE_NO_QUERIES, ACTIVE)
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_IDLE_USERS(
+	USER_NAME,
+	CREATED_ON,
+	LAST_SUCCESS_LOGIN,
+	DAYS_SINCE_LOGIN,
+	QUERIES_30D,
+	STATUS
+) as SELECT u.name AS user_name, u.created_on, u.last_success_login, DATEDIFF('day', u.last_success_login, CURRENT_TIMESTAMP()) AS days_since_login, COALESCE(q.query_count, 0) AS queries_30d, CASE WHEN u.last_success_login IS NULL THEN 'NEVER_LOGGED_IN' WHEN DATEDIFF('day', u.last_success_login, CURRENT_TIMESTAMP()) > 90 THEN 'DORMANT_90D+' WHEN DATEDIFF('day', u.last_success_login, CURRENT_TIMESTAMP()) > 30 THEN 'INACTIVE_30D+' ELSE 'ACTIVE' END AS status FROM SNOWFLAKE.ACCOUNT_USAGE.USERS u LEFT JOIN ( SELECT user_name, COUNT(*) AS query_count FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY WHERE start_time >= DATEADD(DAY, -30, CURRENT_DATE()) GROUP BY user_name ) q ON u.name = q.user_name WHERE u.deleted_on IS NULL;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_LOGIN_HISTORY
+-- Consumed In: People -> Identity & Access
+-- Metrics    : Daily login volume, successful vs failed authentication attempts, unique client IPs
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_LOGIN_HISTORY(
+	USER_NAME,
+	LOGIN_DATE,
+	LOGIN_COUNT,
+	SUCCESSFUL_LOGINS,
+	FAILED_LOGINS,
+	UNIQUE_IPS
+) as
+SELECT
+    user_name,
+    DATE_TRUNC('day', event_timestamp)::DATE AS login_date,
+    COUNT(*) AS login_count,
+    COUNT(CASE WHEN is_success = 'YES' THEN 1 END) AS successful_logins,
+    COUNT(CASE WHEN is_success = 'NO' THEN 1 END) AS failed_logins,
+    COUNT(DISTINCT client_ip) AS unique_ips
+FROM SNOWFLAKE.ACCOUNT_USAGE.LOGIN_HISTORY
+WHERE event_timestamp >= DATEADD(DAY, -365, CURRENT_DATE())
+GROUP BY user_name, DATE_TRUNC('day', event_timestamp);
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_IDENTITY_POSTURE
+-- Consumed In: People -> Identity & Access
+-- Metrics    : MFA enrollment posture, disabled/locked accounts, service vs person users, days since login
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_IDENTITY_POSTURE(
+	USER_NAME,
+	USER_TYPE,
+	DISABLED,
+	HAS_MFA,
+	SNOWFLAKE_LOCK,
+	CREATED_ON,
+	LAST_SUCCESS_LOGIN,
+	DAYS_SINCE_LOGIN,
+	DEFAULT_ROLE,
+	DEFAULT_WAREHOUSE
+) as
+SELECT
+    name AS user_name,
+    type AS user_type,
+    disabled,
+    COALESCE(has_mfa, FALSE) AS has_mfa,
+    snowflake_lock,
+    created_on,
+    last_success_login,
+    DATEDIFF('day', last_success_login, CURRENT_TIMESTAMP()) AS days_since_login,
+    default_role,
+    default_warehouse
+FROM SNOWFLAKE.ACCOUNT_USAGE.USERS
+WHERE deleted_on IS NULL;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_CLIENT_SESSIONS
+-- Consumed In: People -> Identity & Access
+-- Metrics    : Session volume by user and client application / driver (Snowsight, Python, JDBC, dbt, BI tools)
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_CLIENT_SESSIONS(
+	USAGE_DATE,
+	USER_NAME,
+	CLIENT_APPLICATION,
+	SESSION_COUNT
+) as
+SELECT
+    DATE_TRUNC('day', created_on)::DATE AS usage_date,
+    user_name,
+    COALESCE(NULLIF(client_application_id, ''), client_application_version, 'UNKNOWN') AS client_application,
+    COUNT(*) AS session_count
+FROM SNOWFLAKE.ACCOUNT_USAGE.SESSIONS
+WHERE created_on >= DATEADD(DAY, -365, CURRENT_TIMESTAMP())
+GROUP BY 1, 2, 3;
+
+
+-- ----------------------------------------------------------------------------
+-- 4D. Platform — Serverless Features, Storage, SPCS Containers & Data Transfer (14 Views)
+-- ----------------------------------------------------------------------------
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_SNOWPIPE_COSTS
+-- Consumed In: Platform -> Serverless
+-- Metrics    : Snowpipe credits, GB ingested, and files loaded per pipe
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_SNOWPIPE_COSTS(
+	PIPE_NAME,
+	USAGE_DATE,
+	TOTAL_CREDITS,
+	GB_INSERTED,
+	FILES_INSERTED
+) as
+SELECT
+    pipe_name,
+    DATE_TRUNC('day', start_time)::DATE AS usage_date,
+    ROUND(SUM(credits_used), 4) AS total_credits,
+    SUM(bytes_inserted) / (1024*1024*1024) AS gb_inserted,
+    SUM(files_inserted) AS files_inserted
+FROM SNOWFLAKE.ACCOUNT_USAGE.PIPE_USAGE_HISTORY
+WHERE start_time >= DATEADD(DAY, -365, CURRENT_DATE())
+GROUP BY pipe_name, DATE_TRUNC('day', start_time);
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_CLUSTERING_COSTS
+-- Consumed In: Platform -> Serverless
+-- Metrics    : Automatic clustering credits and GB reclustered per table
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_CLUSTERING_COSTS(
+	DATABASE_NAME,
+	SCHEMA_NAME,
+	TABLE_NAME,
+	USAGE_DATE,
+	CLUSTERING_CREDITS,
+	GB_RECLUSTERED
+) as
+SELECT
+    database_name,
+    schema_name,
+    table_name,
+    DATE_TRUNC('day', start_time)::DATE AS usage_date,
+    ROUND(SUM(credits_used), 4) AS clustering_credits,
+    SUM(num_bytes_reclustered) / (1024*1024*1024) AS gb_reclustered
+FROM SNOWFLAKE.ACCOUNT_USAGE.AUTOMATIC_CLUSTERING_HISTORY
+WHERE start_time >= DATEADD(DAY, -365, CURRENT_DATE())
+GROUP BY database_name, schema_name, table_name, DATE_TRUNC('day', start_time);
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_MATERIALIZED_VIEW_COSTS
+-- Consumed In: Platform -> Serverless
+-- Metrics    : Materialized view background refresh credits per table
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_MATERIALIZED_VIEW_COSTS(
+	DATABASE_NAME,
+	SCHEMA_NAME,
+	TABLE_NAME,
+	USAGE_DATE,
+	MV_CREDITS
+) as
+SELECT
+    database_name,
+    schema_name,
+    table_name,
+    DATE_TRUNC('day', start_time)::DATE AS usage_date,
+    ROUND(SUM(credits_used), 4) AS mv_credits
+FROM SNOWFLAKE.ACCOUNT_USAGE.MATERIALIZED_VIEW_REFRESH_HISTORY
+WHERE start_time >= DATEADD(DAY, -365, CURRENT_DATE())
+GROUP BY database_name, schema_name, table_name, DATE_TRUNC('day', start_time);
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_SEARCH_OPTIMIZATION_COSTS
+-- Consumed In: Platform -> Serverless
+-- Metrics    : Search Optimization Service (SOS) maintenance credits per table
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_SEARCH_OPTIMIZATION_COSTS(
+	DATABASE_NAME,
+	SCHEMA_NAME,
+	TABLE_NAME,
+	USAGE_DATE,
+	SEARCH_OPT_CREDITS
+) as
+SELECT
+    database_name,
+    schema_name,
+    base_table_name AS table_name,
+    DATE_TRUNC('day', start_time)::DATE AS usage_date,
+    ROUND(SUM(credits_used), 4) AS search_opt_credits
+FROM SNOWFLAKE.ACCOUNT_USAGE.SEARCH_OPTIMIZATION_HISTORY
+WHERE start_time >= DATEADD(DAY, -365, CURRENT_DATE())
+GROUP BY database_name, schema_name, base_table_name, DATE_TRUNC('day', start_time);
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_SERVERLESS_TASKS
+-- Consumed In: Platform -> Serverless
+-- Metrics    : Serverless task daily credit consumption by database/schema/task
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_SERVERLESS_TASKS(
+	USAGE_DATE,
+	DATABASE_NAME,
+	SCHEMA_NAME,
+	TASK_NAME,
+	CREDITS_USED
+) as
+SELECT
+    DATE_TRUNC('day', start_time)::DATE AS usage_date,
+    database_name,
+    schema_name,
+    task_name,
+    ROUND(SUM(credits_used), 4) AS credits_used
+FROM SNOWFLAKE.ACCOUNT_USAGE.SERVERLESS_TASK_HISTORY
+WHERE start_time >= DATEADD(DAY, -365, CURRENT_TIMESTAMP())
+GROUP BY 1, 2, 3, 4;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_TASK_HEALTH
+-- Consumed In: Platform -> Serverless
+-- Metrics    : 14-day task execution health (SUCCEEDED vs FAILED/CANCELLED, avg runtime, last failure)
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_TASK_HEALTH(
+	DATABASE_NAME,
+	SCHEMA_NAME,
+	TASK_NAME,
+	STATE,
+	RUNS_14D,
+	AVG_RUNTIME_SEC,
+	LAST_SCHEDULED,
+	LAST_FAILED
+) as
+SELECT
+    database_name,
+    schema_name,
+    name AS task_name,
+    state,
+    COUNT(*) AS runs_14d,
+    ROUND(AVG(DATEDIFF('second', query_start_time, completed_time)), 1) AS avg_runtime_sec,
+    MAX(scheduled_time) AS last_scheduled,
+    MAX(IFF(state = 'FAILED', scheduled_time, NULL)) AS last_failed
+FROM SNOWFLAKE.ACCOUNT_USAGE.TASK_HISTORY
+WHERE scheduled_time >= DATEADD('day', -14, CURRENT_TIMESTAMP())
+GROUP BY 1, 2, 3, 4;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_REPLICATION_COSTS
+-- Consumed In: Platform -> Serverless
+-- Metrics    : Database replication credits and GB transferred
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_REPLICATION_COSTS(
+	USAGE_DATE,
+	DATABASE_NAME,
+	CREDITS_USED,
+	GB_TRANSFERRED
+) as
+SELECT
+    DATE_TRUNC('day', start_time)::DATE AS usage_date,
+    database_name,
+    ROUND(SUM(credits_used), 4) AS credits_used,
+    ROUND(SUM(bytes_transferred) / POWER(1024, 3), 3) AS gb_transferred
+FROM SNOWFLAKE.ACCOUNT_USAGE.DATABASE_REPLICATION_USAGE_HISTORY
+WHERE start_time >= DATEADD(DAY, -365, CURRENT_TIMESTAMP())
+GROUP BY 1, 2;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_DYNAMIC_TABLES
+-- Consumed In: Platform -> Serverless
+-- Metrics    : Dynamic table refresh counts, succeeded/failed runs, avg refresh duration, attributed credits
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_DYNAMIC_TABLES(
+	QUALIFIED_NAME,
+	DATABASE_NAME,
+	SCHEMA_NAME,
+	DYNAMIC_TABLE_NAME,
+	REFRESH_DATE,
+	REFRESH_COUNT,
+	SUCCEEDED_COUNT,
+	FAILED_COUNT,
+	AVG_REFRESH_SECONDS,
+	CREDITS_USED,
+	LAST_REFRESH_TIME
+) as
+SELECT
+    d.qualified_name,
+    d.database_name,
+    d.schema_name,
+    d.name AS dynamic_table_name,
+    DATE_TRUNC('day', d.refresh_start_time)::DATE AS refresh_date,
+    COUNT(*) AS refresh_count,
+    COUNT_IF(d.state = 'SUCCEEDED') AS succeeded_count,
+    COUNT_IF(d.state = 'FAILED') AS failed_count,
+    ROUND(AVG(DATEDIFF(SECOND, d.refresh_start_time, d.refresh_end_time)), 1) AS avg_refresh_seconds,
+    ROUND(SUM(COALESCE(qa.credits_attributed_compute, 0) + COALESCE(qa.credits_used_query_acceleration, 0)), 4) AS credits_used,
+    MAX(d.refresh_end_time) AS last_refresh_time
+FROM SNOWFLAKE.ACCOUNT_USAGE.DYNAMIC_TABLE_REFRESH_HISTORY d
+LEFT JOIN SNOWFLAKE.ACCOUNT_USAGE.QUERY_ATTRIBUTION_HISTORY qa
+    ON qa.query_id = d.query_id
+WHERE d.refresh_start_time >= DATEADD(DAY, -365, CURRENT_DATE())
+GROUP BY d.qualified_name, d.database_name, d.schema_name, d.name, DATE_TRUNC('day', d.refresh_start_time);
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_HIDDEN_WORKLOAD_COSTS
+-- Consumed In: Platform -> Serverless
+-- Metrics    : Native Apps, Data Quality Monitoring (DMF), and Notebook Container Runtime credits
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_HIDDEN_WORKLOAD_COSTS(
+	USAGE_DATE,
+	WORKLOAD_CATEGORY,
+	OBJECT_NAME,
+	CREDITS_USED
+) as
+SELECT
+    usage_date,
+    'NATIVE_APP' AS workload_category,
+    application_name AS object_name,
+    ROUND(SUM(credits_used), 4) AS credits_used
+FROM SNOWFLAKE.ACCOUNT_USAGE.APPLICATION_DAILY_USAGE_HISTORY
+WHERE usage_date >= DATEADD(DAY, -365, CURRENT_DATE())
+GROUP BY 1, 2, 3
+UNION ALL
+SELECT
+    DATE_TRUNC('day', start_time)::DATE AS usage_date,
+    'DATA_QUALITY_MONITORING' AS workload_category,
+    COALESCE(table_name, 'ACCOUNT_DMF') AS object_name,
+    ROUND(SUM(credits_used), 4) AS credits_used
+FROM SNOWFLAKE.ACCOUNT_USAGE.DATA_QUALITY_MONITORING_USAGE_HISTORY
+WHERE start_time >= DATEADD(DAY, -365, CURRENT_DATE())
+GROUP BY 1, 2, 3
+UNION ALL
+SELECT
+    DATE_TRUNC('day', start_time)::DATE AS usage_date,
+    'NOTEBOOK_CONTAINER_RUNTIME' AS workload_category,
+    notebook_name AS object_name,
+    ROUND(SUM(credits), 4) AS credits_used
+FROM SNOWFLAKE.ACCOUNT_USAGE.NOTEBOOKS_CONTAINER_RUNTIME_HISTORY
+WHERE start_time >= DATEADD(DAY, -365, CURRENT_DATE())
+GROUP BY 1, 2, 3;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_STORAGE_DAILY
+-- Consumed In: Platform -> Storage Analytics
+-- Metrics    : Daily database, fail-safe, and hybrid table GB trends & growth
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_STORAGE_DAILY(
+	DATABASE_NAME,
+	USAGE_DATE,
+	DATABASE_GB,
+	FAILSAFE_GB,
+	HYBRID_TABLE_GB,
+	TOTAL_GB
+) as
+SELECT
+    database_name,
+    usage_date,
+    ROUND(average_database_bytes / POW(1024, 3), 2) AS database_gb,
+    ROUND(average_failsafe_bytes / POW(1024, 3), 2) AS failsafe_gb,
+    ROUND(COALESCE(average_hybrid_table_storage_bytes, 0) / POW(1024, 3), 2) AS hybrid_table_gb,
+    ROUND((average_database_bytes + average_failsafe_bytes + COALESCE(average_hybrid_table_storage_bytes, 0)) / POW(1024, 3), 2) AS total_gb
+FROM SNOWFLAKE.ACCOUNT_USAGE.DATABASE_STORAGE_USAGE_HISTORY
+WHERE usage_date >= DATEADD(DAY, -365, CURRENT_DATE());
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_TABLE_STORAGE
+-- Consumed In: Platform -> Storage Analytics
+-- Metrics    : Top tables by active, time-travel, fail-safe, and retained-clone storage GB (including dropped tables)
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_TABLE_STORAGE(
+	DATABASE_NAME,
+	SCHEMA_NAME,
+	TABLE_NAME,
+	ACTIVE_GB,
+	TIME_TRAVEL_GB,
+	FAILSAFE_GB,
+	CLONE_GB,
+	TOTAL_GB,
+	IS_DROPPED
+) as
+SELECT
+    table_catalog AS database_name,
+    table_schema AS schema_name,
+    table_name,
+    ROUND(active_bytes / POWER(1024, 3), 3) AS active_gb,
+    ROUND(time_travel_bytes / POWER(1024, 3), 3) AS time_travel_gb,
+    ROUND(failsafe_bytes / POWER(1024, 3), 3) AS failsafe_gb,
+    ROUND(retained_for_clone_bytes / POWER(1024, 3), 3) AS clone_gb,
+    ROUND((active_bytes + time_travel_bytes + failsafe_bytes + retained_for_clone_bytes)
+        / POWER(1024, 3), 3) AS total_gb,
+    IFF(deleted, TRUE, FALSE) AS is_dropped
+FROM SNOWFLAKE.ACCOUNT_USAGE.TABLE_STORAGE_METRICS
+WHERE COALESCE(active_bytes, 0) + COALESCE(time_travel_bytes, 0)
+    + COALESCE(failsafe_bytes, 0) + COALESCE(retained_for_clone_bytes, 0) > 0;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_UNUSED_OBJECTS
+-- Consumed In: Overview -> Advanced & Platform -> Storage Analytics
+-- Metrics    : Tables ≥1 MB with zero or stale reads in ACCESS_HISTORY over 90 days (cleanup candidates)
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_UNUSED_OBJECTS(
+	OBJECT_NAME,
+	DATABASE_NAME,
+	TOTAL_GB,
+	FAILSAFE_GB,
+	LAST_ACCESSED,
+	QUERIES_90D,
+	USERS_90D,
+	DAYS_SINCE_ACCESS
+) as
+WITH accessed AS (
+    SELECT
+        UPPER(obj.value:"objectName"::STRING) AS object_name,
+        MAX(ah.query_start_time) AS last_accessed,
+        COUNT(DISTINCT ah.query_id) AS queries_90d,
+        COUNT(DISTINCT ah.user_name) AS users_90d
+    FROM SNOWFLAKE.ACCOUNT_USAGE.ACCESS_HISTORY ah,
+         LATERAL FLATTEN(input => ah.base_objects_accessed) obj
+    WHERE ah.query_start_time >= DATEADD('day', -90, CURRENT_TIMESTAMP())
+      AND UPPER(obj.value:"objectDomain"::STRING) IN ('TABLE', 'VIEW')
+    GROUP BY 1
+)
+SELECT
+    s.table_catalog || '.' || s.table_schema || '.' || s.table_name AS object_name,
+    s.table_catalog AS database_name,
+    ROUND((s.active_bytes + s.time_travel_bytes + s.failsafe_bytes + s.retained_for_clone_bytes)
+        / POWER(1024, 3), 3) AS total_gb,
+    ROUND(s.failsafe_bytes / POWER(1024, 3), 3) AS failsafe_gb,
+    a.last_accessed,
+    COALESCE(a.queries_90d, 0) AS queries_90d,
+    COALESCE(a.users_90d, 0) AS users_90d,
+    DATEDIFF('day', COALESCE(a.last_accessed, s.table_created), CURRENT_TIMESTAMP()) AS days_since_access
+FROM SNOWFLAKE.ACCOUNT_USAGE.TABLE_STORAGE_METRICS s
+LEFT JOIN accessed a
+  ON UPPER(s.table_catalog || '.' || s.table_schema || '.' || s.table_name) = a.object_name
+WHERE COALESCE(s.deleted, FALSE) = FALSE
+  AND COALESCE(a.queries_90d, 0) = 0
+  AND (s.active_bytes + s.time_travel_bytes + s.failsafe_bytes) > POWER(1024, 3) * 0.5;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_SPCS_SERVICE_COSTS
+-- Consumed In: Platform -> SPCS Control Center & Plan -> Actions
+-- Metrics    : Snowpark Container Services daily/lifetime credits, active hours, burn rate & monthly projection
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_SPCS_SERVICE_COSTS(
+	COMPUTE_POOL_NAME,
+	WORKLOAD_NAME,
+	USAGE_DATE,
+	DAILY_CREDITS,
+	ACTIVE_HOURS,
+	CREDITS_PER_HOUR,
+	LIFETIME_CREDITS,
+	LIFETIME_HOURS,
+	ACTIVE_DAYS,
+	AVG_DAILY_CREDITS,
+	LAST_ACTIVE_DATE,
+	PROJECTED_MONTHLY_CREDITS
+) as
+WITH pool_daily AS (
+    SELECT
+        COMPUTE_POOL_NAME,
+        COALESCE(APPLICATION_NAME, 'STREAMLIT / NOTEBOOK')  AS WORKLOAD_NAME,
+        START_TIME::DATE                                    AS USAGE_DATE,
+        SUM(CREDITS_USED)                                   AS DAILY_CREDITS,
+        COUNT(*)                                            AS ACTIVE_HOURS
+    FROM SNOWFLAKE.ACCOUNT_USAGE.SNOWPARK_CONTAINER_SERVICES_HISTORY
+    GROUP BY 1, 2, 3
+),
+totals AS (
+    SELECT
+        COMPUTE_POOL_NAME,
+        WORKLOAD_NAME,
+        SUM(DAILY_CREDITS)                                  AS LIFETIME_CREDITS,
+        SUM(ACTIVE_HOURS)                                   AS LIFETIME_HOURS,
+        COUNT(DISTINCT USAGE_DATE)                          AS ACTIVE_DAYS,
+        MAX(USAGE_DATE)                                     AS LAST_ACTIVE_DATE
+    FROM pool_daily
+    GROUP BY 1, 2
+)
+SELECT
+    p.COMPUTE_POOL_NAME,
+    p.WORKLOAD_NAME,
+    p.USAGE_DATE,
+    ROUND(p.DAILY_CREDITS, 4)                               AS DAILY_CREDITS,
+    p.ACTIVE_HOURS,
+    ROUND(p.DAILY_CREDITS / NULLIF(p.ACTIVE_HOURS, 0), 4)   AS CREDITS_PER_HOUR,
+    ROUND(t.LIFETIME_CREDITS, 4)                            AS LIFETIME_CREDITS,
+    t.LIFETIME_HOURS,
+    t.ACTIVE_DAYS,
+    ROUND(t.LIFETIME_CREDITS / NULLIF(t.ACTIVE_DAYS, 0), 4) AS AVG_DAILY_CREDITS,
+    t.LAST_ACTIVE_DATE,
+    ROUND(t.LIFETIME_CREDITS / NULLIF(t.ACTIVE_DAYS, 0) * 30, 2) AS PROJECTED_MONTHLY_CREDITS
+FROM pool_daily p
+JOIN totals t
+  ON p.COMPUTE_POOL_NAME = t.COMPUTE_POOL_NAME
+ AND p.WORKLOAD_NAME = t.WORKLOAD_NAME
+ORDER BY p.USAGE_DATE DESC, p.DAILY_CREDITS DESC;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_DATA_TRANSFER
+-- Consumed In: Platform -> SPCS Control Center (Data Transfer & Egress)
+-- Metrics    : Cross-region / cross-cloud data transfer count and GB egress
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_DATA_TRANSFER(
+	TRANSFER_DATE,
+	SOURCE_CLOUD,
+	SOURCE_REGION,
+	TARGET_CLOUD,
+	TARGET_REGION,
+	TRANSFER_TYPE,
+	TRANSFER_COUNT,
+	GB_TRANSFERRED
+) as
+SELECT
+    DATE_TRUNC('day', start_time)::DATE AS transfer_date,
+    source_cloud,
+    source_region,
+    target_cloud,
+    target_region,
+    transfer_type,
+    COUNT(*) AS transfer_count,
+    ROUND(SUM(bytes_transferred) / POW(1024, 3), 2) AS gb_transferred
+FROM SNOWFLAKE.ACCOUNT_USAGE.DATA_TRANSFER_HISTORY
+WHERE start_time >= DATEADD(DAY, -365, CURRENT_DATE())
+GROUP BY DATE_TRUNC('day', start_time), source_cloud, source_region, target_cloud, target_region, transfer_type;
+
+
+-- ----------------------------------------------------------------------------
+-- 4E. AI / Cortex — Product Spend, Model Token Economics & User Attribution (8 Views)
+-- ----------------------------------------------------------------------------
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_CORTEX_AI_USAGE
+-- Consumed In: Overview -> Advanced & AI / Cortex
+-- Metrics    : Daily AI_SERVICES / Cortex product credits used vs billed
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_CORTEX_AI_USAGE(
+	USAGE_DATE,
+	SERVICE_TYPE,
+	CREDITS_USED,
+	CREDITS_BILLED,
+	COMPUTE_CREDITS,
+	CLOUD_SERVICES_CREDITS
+) as
+WITH ai_metering AS (
+    SELECT
+        SERVICE_TYPE,
+        TRY_TO_DATE(REPLACE(USAGE_DATE::VARCHAR, '"', '')) AS USAGE_DATE,
+        CREDITS_USED_COMPUTE,
+        CREDITS_USED_CLOUD_SERVICES,
+        CREDITS_USED,
+        CREDITS_BILLED
+    FROM SNOWFLAKE.ACCOUNT_USAGE.METERING_DAILY_HISTORY
+    WHERE SERVICE_TYPE IN (
+        'AI_FUNCTIONS', 'AI_INFERENCE', 'AI_SERVICES', 'AI_GATEWAY',
+        'CORTEX_AGENTS', 'CORTEX_ANALYST', 'CORTEX_CODE_SNOWSIGHT',
+        'CORTEX_CODE_CLI', 'CORTEX_CODE_DESKTOP', 'CORTEX_SEARCH',
+        'CORTEX_REST_API', 'CORTEX_FINE_TUNING', 'CORTEX_DOCUMENT_PROCESSING',
+        'DOCUMENT_AI', 'SNOWFLAKE_COCO_SNOWSIGHT', 'SNOWFLAKE_COCO',
+        'SNOWFLAKE_COWORK', 'SNOWFLAKE_INTELLIGENCE',
+        'SNOWPARK_CONTAINER_SERVICES'
+    )
+)
+SELECT
+    USAGE_DATE,
+    SERVICE_TYPE,
+    ROUND(CREDITS_USED, 6)                  AS CREDITS_USED,
+    ROUND(CREDITS_BILLED, 6)                AS CREDITS_BILLED,
+    ROUND(CREDITS_USED_COMPUTE, 6)          AS COMPUTE_CREDITS,
+    ROUND(CREDITS_USED_CLOUD_SERVICES, 6)   AS CLOUD_SERVICES_CREDITS
+FROM ai_metering
+WHERE USAGE_DATE IS NOT NULL
+ORDER BY USAGE_DATE DESC, CREDITS_USED DESC;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_CORTEX_MODEL_USAGE
+-- Consumed In: AI / Cortex
+-- Metrics    : Per-model & function invocations, input/output/bulk tokens, total credits, avg credits & tokens per call
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_CORTEX_MODEL_USAGE(
+	USAGE_DATE,
+	FUNCTION_NAME,
+	MODEL_NAME,
+	INVOCATIONS,
+	TOTAL_INPUT_TOKENS,
+	TOTAL_OUTPUT_TOKENS,
+	TOTAL_BULK_TOKENS,
+	TOTAL_TOKENS,
+	TOTAL_CREDITS,
+	AVG_CREDITS_PER_CALL,
+	AVG_TOKENS_PER_CALL
+) as
+WITH flattened AS (
+    SELECT
+        h.START_TIME::DATE                        AS USAGE_DATE,
+        h.FUNCTION_NAME,
+        COALESCE(h.MODEL_NAME, 'N/A')            AS MODEL_NAME,
+        h.CREDITS,
+        f.value:key:metric::STRING                AS METRIC_TYPE,
+        TRY_TO_NUMBER(f.value:value::STRING)      AS TOKEN_VALUE
+    FROM SNOWFLAKE.ACCOUNT_USAGE.CORTEX_AI_FUNCTIONS_USAGE_HISTORY h,
+         LATERAL FLATTEN(INPUT => h.METRICS) f
+    WHERE h.IS_COMPLETED = TRUE
+),
+per_call AS (
+    SELECT
+        USAGE_DATE,
+        FUNCTION_NAME,
+        MODEL_NAME,
+        CREDITS,
+        SUM(CASE WHEN METRIC_TYPE = 'input'  THEN TOKEN_VALUE ELSE 0 END) AS INPUT_TOKENS,
+        SUM(CASE WHEN METRIC_TYPE = 'output' THEN TOKEN_VALUE ELSE 0 END) AS OUTPUT_TOKENS,
+        SUM(CASE WHEN METRIC_TYPE = 'total'  THEN TOKEN_VALUE ELSE 0 END) AS BULK_TOKENS
+    FROM flattened
+    GROUP BY 1, 2, 3, 4
+)
+SELECT
+    USAGE_DATE,
+    FUNCTION_NAME,
+    MODEL_NAME,
+    COUNT(*)                                    AS INVOCATIONS,
+    SUM(INPUT_TOKENS)                           AS TOTAL_INPUT_TOKENS,
+    SUM(OUTPUT_TOKENS)                          AS TOTAL_OUTPUT_TOKENS,
+    SUM(BULK_TOKENS)                            AS TOTAL_BULK_TOKENS,
+    SUM(INPUT_TOKENS + OUTPUT_TOKENS + BULK_TOKENS) AS TOTAL_TOKENS,
+    ROUND(SUM(CREDITS), 6)                      AS TOTAL_CREDITS,
+    ROUND(SUM(CREDITS) / NULLIF(COUNT(*), 0), 8) AS AVG_CREDITS_PER_CALL,
+    ROUND(SUM(INPUT_TOKENS + OUTPUT_TOKENS + BULK_TOKENS) / NULLIF(COUNT(*), 0), 0) AS AVG_TOKENS_PER_CALL
+FROM per_call
+GROUP BY 1, 2, 3
+ORDER BY USAGE_DATE DESC, TOTAL_CREDITS DESC;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_COCO_SNOWSIGHT_USERS
+-- Consumed In: AI / Cortex (Base view for VW_AI_USER_ATTRIBUTION + fallback)
+-- Metrics    : Per-user Cortex Code in Snowsight requests, token credits, and tokens
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_COCO_SNOWSIGHT_USERS(
+	USAGE_DATE,
+	USER_NAME,
+	SURFACE,
+	REQUESTS,
+	CREDITS,
+	TOKENS
+) as
+SELECT
+    DATE_TRUNC('day', usage_time)::DATE AS USAGE_DATE,
+    COALESCE(NULLIF(TRIM(user_name), ''), 'UNKNOWN') AS USER_NAME,
+    'CoCo in Snowsight' AS SURFACE,
+    COUNT(*) AS REQUESTS,
+    ROUND(SUM(token_credits), 6) AS CREDITS,
+    SUM(tokens) AS TOKENS
+FROM SNOWFLAKE.ACCOUNT_USAGE.CORTEX_CODE_SNOWSIGHT_USAGE_HISTORY
+GROUP BY 1, 2, 3;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_COCO_OTHER_USERS
+-- Consumed In: AI / Cortex (Base view for VW_AI_USER_ATTRIBUTION + fallback)
+-- Metrics    : Per-user Cortex Code CLI & Desktop requests, token credits, and tokens
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_COCO_OTHER_USERS(
+	USAGE_DATE,
+	USER_NAME,
+	SURFACE,
+	REQUESTS,
+	CREDITS,
+	TOKENS
+) as
+SELECT
+    DATE_TRUNC('day', usage_time)::DATE AS USAGE_DATE,
+    COALESCE(NULLIF(TRIM(user_name), ''), 'UNKNOWN') AS USER_NAME,
+    CASE LOWER(interface)
+        WHEN 'cli' THEN 'CoCo CLI'
+        WHEN 'desktop' THEN 'CoCo Desktop'
+        ELSE 'CoCo ' || COALESCE(interface, 'other')
+    END AS SURFACE,
+    COUNT(*) AS REQUESTS,
+    ROUND(SUM(token_credits), 6) AS CREDITS,
+    SUM(tokens) AS TOKENS
+FROM SNOWFLAKE.ACCOUNT_USAGE.SNOWFLAKE_COCO_USAGE_HISTORY
+WHERE LOWER(COALESCE(interface, '')) IN ('cli', 'desktop')
+GROUP BY 1, 2, 3;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_CORTEX_ANALYST_USERS
+-- Consumed In: AI / Cortex (Base view for VW_AI_USER_ATTRIBUTION + fallback)
+-- Metrics    : Per-user Cortex Analyst requests and credits
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_CORTEX_ANALYST_USERS(
+	USAGE_DATE,
+	USER_NAME,
+	SURFACE,
+	REQUESTS,
+	CREDITS,
+	TOKENS
+) as
+SELECT
+    DATE_TRUNC('day', start_time)::DATE AS USAGE_DATE,
+    COALESCE(NULLIF(TRIM(username), ''), 'UNKNOWN') AS USER_NAME,
+    'Cortex Analyst' AS SURFACE,
+    SUM(request_count) AS REQUESTS,
+    ROUND(SUM(credits), 6) AS CREDITS,
+    CAST(NULL AS FLOAT) AS TOKENS
+FROM SNOWFLAKE.ACCOUNT_USAGE.CORTEX_ANALYST_USAGE_HISTORY
+GROUP BY 1, 2, 3;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_CORTEX_AGENT_USERS
+-- Consumed In: AI / Cortex (Base view for VW_AI_USER_ATTRIBUTION + fallback)
+-- Metrics    : Per-user Cortex Agents requests, token credits, and tokens
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_CORTEX_AGENT_USERS(
+	USAGE_DATE,
+	USER_NAME,
+	SURFACE,
+	REQUESTS,
+	CREDITS,
+	TOKENS
+) as
+SELECT
+    DATE_TRUNC('day', start_time)::DATE AS USAGE_DATE,
+    COALESCE(NULLIF(TRIM(user_name), ''), 'UNKNOWN') AS USER_NAME,
+    'Cortex Agents' AS SURFACE,
+    COUNT(*) AS REQUESTS,
+    ROUND(SUM(COALESCE(token_credits, 0)), 6) AS CREDITS,
+    SUM(COALESCE(tokens, 0)) AS TOKENS
+FROM SNOWFLAKE.ACCOUNT_USAGE.CORTEX_AGENT_USAGE_HISTORY
+GROUP BY 1, 2, 3;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_CORTEX_FN_USERS
+-- Consumed In: AI / Cortex (Base view for VW_AI_USER_ATTRIBUTION + fallback)
+-- Metrics    : Per-user Cortex SQL AI functions (COMPLETE, EMBED, etc.) requests and credits
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_CORTEX_FN_USERS(
+	USAGE_DATE,
+	USER_NAME,
+	SURFACE,
+	REQUESTS,
+	CREDITS,
+	TOKENS
+) as
+SELECT
+    DATE_TRUNC('day', f.start_time)::DATE AS USAGE_DATE,
+    COALESCE(NULLIF(TRIM(u.name), ''), NULLIF(TRIM(q.user_name), ''), 'UNKNOWN') AS USER_NAME,
+    'Cortex SQL functions' AS SURFACE,
+    COUNT(*) AS REQUESTS,
+    ROUND(SUM(f.credits), 6) AS CREDITS,
+    CAST(NULL AS FLOAT) AS TOKENS
+FROM SNOWFLAKE.ACCOUNT_USAGE.CORTEX_AI_FUNCTIONS_USAGE_HISTORY f
+LEFT JOIN SNOWFLAKE.ACCOUNT_USAGE.USERS u
+    ON u.user_id = TRY_TO_NUMBER(TO_VARCHAR(f.user_id))
+LEFT JOIN SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY q
+    ON q.query_id = f.query_id
+GROUP BY 1, 2, 3;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_AI_USER_ATTRIBUTION
+-- Consumed In: AI / Cortex
+-- Metrics    : Unified all-time per-user AI attribution across CoCo Snowsight/CLI/Desktop, Analyst, Agents, SQL Functions, Snowflake Intelligence & REST API
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_AI_USER_ATTRIBUTION(
+	USAGE_DATE,
+	USER_NAME,
+	SURFACE,
+	REQUESTS,
+	CREDITS,
+	TOKENS
+) as
+SELECT * FROM ECOMMERCE_DEV.COST_ANALYTICS.VW_COCO_SNOWSIGHT_USERS
+UNION ALL SELECT * FROM ECOMMERCE_DEV.COST_ANALYTICS.VW_CORTEX_ANALYST_USERS
+UNION ALL SELECT * FROM ECOMMERCE_DEV.COST_ANALYTICS.VW_CORTEX_AGENT_USERS
+UNION ALL SELECT * FROM ECOMMERCE_DEV.COST_ANALYTICS.VW_CORTEX_FN_USERS
+UNION ALL SELECT * FROM ECOMMERCE_DEV.COST_ANALYTICS.VW_COCO_OTHER_USERS
+UNION ALL
+SELECT
+    DATE_TRUNC('day', start_time)::DATE AS USAGE_DATE,
+    COALESCE(NULLIF(TRIM(user_name), ''), 'UNKNOWN') AS USER_NAME,
+    'Snowflake Intelligence' AS SURFACE,
+    COUNT(*) AS REQUESTS,
+    ROUND(SUM(COALESCE(token_credits, 0)), 6) AS CREDITS,
+    SUM(COALESCE(tokens, 0))::FLOAT AS TOKENS
+FROM SNOWFLAKE.ACCOUNT_USAGE.SNOWFLAKE_INTELLIGENCE_USAGE_HISTORY
+GROUP BY 1, 2, 3
+UNION ALL
+SELECT
+    DATE_TRUNC('day', r.start_time)::DATE AS USAGE_DATE,
+    COALESCE(NULLIF(TRIM(u.name), ''), 'UNKNOWN') AS USER_NAME,
+    'Cortex REST API' AS SURFACE,
+    COUNT(*) AS REQUESTS,
+    0::FLOAT AS CREDITS,
+    SUM(COALESCE(r.tokens, 0))::FLOAT AS TOKENS
+FROM SNOWFLAKE.ACCOUNT_USAGE.CORTEX_REST_API_USAGE_HISTORY r
+LEFT JOIN SNOWFLAKE.ACCOUNT_USAGE.USERS u
+    ON u.user_id = r.user_id
+GROUP BY 1, 2, 3;
+
+
+-- ----------------------------------------------------------------------------
+-- 4F. Queries — Latency, Queuing, Anti-Patterns & Pruning/Optima Advisor (8 Views)
+-- ----------------------------------------------------------------------------
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_QUERY_PERFORMANCE
+-- Consumed In: Queries -> Query Performance
+-- Metrics    : Daily query volume, avg/max duration, total GB scanned, total GB spilled, failed query count
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_QUERY_PERFORMANCE(
+	QUERY_DATE,
+	WAREHOUSE_NAME,
+	USER_NAME,
+	TOTAL_QUERIES,
+	AVG_DURATION_SEC,
+	MAX_DURATION_SEC,
+	TOTAL_GB_SCANNED,
+	TOTAL_GB_SPILLED,
+	FAILED_QUERIES
+) as
+SELECT
+    DATE_TRUNC('day', start_time)::DATE AS query_date,
+    warehouse_name,
+    user_name,
+    COUNT(*) AS total_queries,
+    ROUND(AVG(total_elapsed_time) / 1000, 2) AS avg_duration_sec,
+    ROUND(MAX(total_elapsed_time) / 1000, 2) AS max_duration_sec,
+    SUM(bytes_scanned) / (1024*1024*1024) AS total_gb_scanned,
+    SUM(bytes_spilled_to_local_storage + bytes_spilled_to_remote_storage) / (1024*1024*1024) AS total_gb_spilled,
+    SUM(CASE WHEN execution_status = 'FAIL' THEN 1 ELSE 0 END) AS failed_queries
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+WHERE start_time >= DATEADD(DAY, -365, CURRENT_DATE())
+GROUP BY DATE_TRUNC('day', start_time), warehouse_name, user_name;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_QUEUE_TIMES
+-- Consumed In: Queries -> Query Performance
+-- Metrics    : Queued query count, queue %, average & max overload queue time, provisioning wait by warehouse
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_QUEUE_TIMES(
+	QUERY_DATE,
+	WAREHOUSE_NAME,
+	TOTAL_QUERIES,
+	QUEUED_QUERIES,
+	QUEUE_PCT,
+	AVG_QUEUE_SEC,
+	MAX_QUEUE_SEC,
+	AVG_PROVISIONING_SEC
+) as
+SELECT
+    DATE_TRUNC('day', start_time)::DATE AS query_date,
+    warehouse_name,
+    COUNT(*) AS total_queries,
+    COUNT(CASE WHEN queued_overload_time > 0 THEN 1 END) AS queued_queries,
+    ROUND(COUNT(CASE WHEN queued_overload_time > 0 THEN 1 END) / NULLIF(COUNT(*), 0) * 100, 1) AS queue_pct,
+    ROUND(AVG(queued_overload_time) / 1000, 2) AS avg_queue_sec,
+    ROUND(MAX(queued_overload_time) / 1000, 2) AS max_queue_sec,
+    ROUND(AVG(queued_provisioning_time) / 1000, 2) AS avg_provisioning_sec
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+WHERE start_time >= DATEADD(DAY, -365, CURRENT_DATE())
+    AND warehouse_name IS NOT NULL
+GROUP BY DATE_TRUNC('day', start_time), warehouse_name;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_FULL_TABLE_SCANS
+-- Consumed In: Queries -> Performance & Anti-Patterns
+-- Metrics    : Top queries scanning ≥80% of micro-partitions (>100 partitions) with GB scanned & duration
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_FULL_TABLE_SCANS(
+	QUERY_DATE,
+	WAREHOUSE_NAME,
+	USER_NAME,
+	QUERY_ID,
+	QUERY_TYPE,
+	DURATION_SEC,
+	SCANNED_GB,
+	PARTITIONS_SCANNED,
+	PARTITIONS_TOTAL,
+	PARTITION_SCAN_PCT
+) as
+SELECT
+    DATE_TRUNC('day', start_time)::DATE AS query_date,
+    warehouse_name,
+    user_name,
+    query_id,
+    query_type,
+    ROUND(total_elapsed_time / 1000, 2) AS duration_sec,
+    ROUND(bytes_scanned / POW(1024, 3), 2) AS scanned_gb,
+    partitions_scanned,
+    partitions_total,
+    ROUND(partitions_scanned / NULLIF(partitions_total, 0) * 100, 1) AS partition_scan_pct
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+WHERE start_time >= DATEADD(DAY, -365, CURRENT_DATE())
+    AND partitions_total > 100
+    AND partitions_scanned >= partitions_total * 0.9
+    AND execution_status = 'SUCCESS';
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_SPILLING_QUERIES
+-- Consumed In: Queries -> Performance & Anti-Patterns
+-- Metrics    : Top queries spilling to local SSD or remote object storage with spill GB & partition scan %
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_SPILLING_QUERIES(
+	QUERY_DATE,
+	WAREHOUSE_NAME,
+	USER_NAME,
+	QUERY_ID,
+	QUERY_TYPE,
+	DURATION_SEC,
+	LOCAL_SPILL_GB,
+	REMOTE_SPILL_GB,
+	SCANNED_GB,
+	PARTITIONS_SCANNED,
+	PARTITIONS_TOTAL,
+	PARTITION_SCAN_PCT
+) as
+SELECT
+    DATE_TRUNC('day', start_time)::DATE AS query_date,
+    warehouse_name,
+    user_name,
+    query_id,
+    query_type,
+    ROUND(total_elapsed_time / 1000, 2) AS duration_sec,
+    ROUND(bytes_spilled_to_local_storage / POW(1024, 3), 2) AS local_spill_gb,
+    ROUND(bytes_spilled_to_remote_storage / POW(1024, 3), 2) AS remote_spill_gb,
+    ROUND(bytes_scanned / POW(1024, 3), 2) AS scanned_gb,
+    partitions_scanned,
+    partitions_total,
+    ROUND(partitions_scanned / NULLIF(partitions_total, 0) * 100, 1) AS partition_scan_pct
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+WHERE start_time >= DATEADD(DAY, -365, CURRENT_DATE())
+    AND (bytes_spilled_to_local_storage > 0 OR bytes_spilled_to_remote_storage > 0)
+    AND execution_status = 'SUCCESS';
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_DUPLICATE_QUERIES
+-- Consumed In: Queries -> Anti-Patterns
+-- Metrics    : Parameterized query hashes executed >5 times/day within 7 days and repeated credits burned
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_DUPLICATE_QUERIES(
+	QUERY_PARAMETERIZED_HASH,
+	WAREHOUSE_NAME,
+	EXECUTION_COUNT,
+	UNIQUE_USERS,
+	TOTAL_CREDITS_WASTED,
+	AVG_CREDITS_PER_EXEC,
+	FIRST_SEEN,
+	LAST_SEEN
+) as
+SELECT
+    query_parameterized_hash,
+    warehouse_name,
+    COUNT(*) AS execution_count,
+    COUNT(DISTINCT user_name) AS unique_users,
+    ROUND(SUM(credits_attributed_compute), 2) AS total_credits_wasted,
+    ROUND(AVG(credits_attributed_compute), 4) AS avg_credits_per_exec,
+    MIN(start_time) AS first_seen,
+    MAX(start_time) AS last_seen
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_ATTRIBUTION_HISTORY
+WHERE start_time >= DATEADD(DAY, -7, CURRENT_DATE())
+    AND query_parameterized_hash IS NOT NULL
+GROUP BY query_parameterized_hash, warehouse_name
+HAVING execution_count > 50;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_FAILED_QUERIES
+-- Consumed In: Queries -> Anti-Patterns
+-- Metrics    : Failed query counts and wasted execution seconds by user, warehouse, and error code/message
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_FAILED_QUERIES(
+	QUERY_DATE,
+	USER_NAME,
+	WAREHOUSE_NAME,
+	ERROR_CODE,
+	ERROR_MESSAGE,
+	FAILURE_COUNT,
+	WASTED_TIME_SEC
+) as
+SELECT
+    DATE_TRUNC('day', start_time)::DATE AS query_date,
+    user_name,
+    warehouse_name,
+    error_code,
+    error_message,
+    COUNT(*) AS failure_count,
+    ROUND(SUM(total_elapsed_time) / 1000, 2) AS wasted_time_sec
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+WHERE start_time >= DATEADD(DAY, -365, CURRENT_DATE())
+    AND execution_status = 'FAIL'
+GROUP BY DATE_TRUNC('day', start_time), user_name, warehouse_name, error_code, error_message;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_QUERY_INSIGHTS
+-- Consumed In: Queries -> Anti-Patterns
+-- Metrics    : Snowflake native QUERY_INSIGHTS opportunity flags, queries flagged, and avg elapsed seconds
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_QUERY_INSIGHTS(
+	USAGE_DATE,
+	WAREHOUSE_NAME,
+	INSIGHT_TYPE_ID,
+	IS_OPPORTUNITY,
+	INSIGHT_COUNT,
+	QUERIES_FLAGGED,
+	AVG_ELAPSED_SEC
+) as
+SELECT
+    DATE_TRUNC('day', start_time)::DATE AS usage_date,
+    warehouse_name,
+    insight_type_id,
+    IFF(is_opportunity, TRUE, FALSE) AS is_opportunity,
+    COUNT(*) AS insight_count,
+    COUNT(DISTINCT query_id) AS queries_flagged,
+    ROUND(AVG(total_elapsed_time) / 1000, 2) AS avg_elapsed_sec
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_INSIGHTS
+WHERE start_time >= DATEADD(DAY, -365, CURRENT_TIMESTAMP())
+GROUP BY 1, 2, 3, 4;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_PRUNING_AND_OPTIMA_ADVISOR
+-- Consumed In: Queries -> Anti-Patterns
+-- Metrics    : Column filter pruning efficiency %, Optima indexing/clustering status, and DO / DO NOT clustering advice
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_PRUNING_AND_OPTIMA_ADVISOR(
+	DATABASE_NAME,
+	SCHEMA_NAME,
+	TABLE_NAME,
+	COLUMN_NAME,
+	ACCESS_TYPE,
+	TOTAL_QUERIES,
+	PARTITIONS_SCANNED,
+	PARTITIONS_PRUNED,
+	OPTIMA_PARTITIONS_PRUNED,
+	PRUNE_EFFICIENCY_PCT,
+	OPTIMA_INDEXING_APPLIED,
+	OPTIMA_CLUSTERING_APPLIED,
+	ACTION_RECOMMENDATION
+) as
+WITH col_pruning AS (
+    SELECT
+        database_name,
+        schema_name,
+        table_name,
+        column_name,
+        access_type,
+        SUM(num_queries) AS total_queries,
+        SUM(partitions_scanned) AS partitions_scanned,
+        SUM(partitions_pruned) AS partitions_pruned,
+        SUM(COALESCE(optima_partitions_pruned, 0)) AS optima_partitions_pruned,
+        ROUND(
+            DIV0NULL(
+                SUM(partitions_pruned) * 100.0,
+                SUM(partitions_scanned) + SUM(partitions_pruned)
+            ),
+            1
+        ) AS prune_efficiency_pct,
+        MAX(ARRAY_SIZE(search_optimization_supported_expressions)) > 0 AS sos_eligible
+    FROM SNOWFLAKE.ACCOUNT_USAGE.COLUMN_QUERY_PRUNING_HISTORY
+    WHERE interval_start_time >= DATEADD(DAY, -30, CURRENT_DATE())
+    GROUP BY database_name, schema_name, table_name, column_name, access_type
+)
+SELECT
+    c.database_name,
+    c.schema_name,
+    c.table_name,
+    c.column_name,
+    c.access_type,
+    c.total_queries,
+    c.partitions_scanned,
+    c.partitions_pruned,
+    c.optima_partitions_pruned,
+    c.prune_efficiency_pct,
+    COALESCE(o.optima_indexing_applied, FALSE) AS optima_indexing_applied,
+    COALESCE(o.optima_clustering_applied, FALSE) AS optima_clustering_applied,
+    CASE
+        WHEN COALESCE(o.optima_indexing_applied, FALSE) OR COALESCE(o.optima_clustering_applied, FALSE)
+            THEN 'DO NOT manually cluster/index — Snowflake Optima is already optimizing this table'
+        WHEN c.prune_efficiency_pct < 30 AND c.partitions_scanned > 100 AND c.sos_eligible
+            THEN 'DO enable Search Optimization or cluster on ' || c.column_name
+        WHEN c.prune_efficiency_pct < 30 AND c.partitions_scanned > 100
+            THEN 'DO consider clustering key on ' || c.column_name || ' or adding filter predicates'
+        ELSE 'OK — pruning efficiency is healthy'
+    END AS action_recommendation
+FROM col_pruning c
+LEFT JOIN SNOWFLAKE.ACCOUNT_USAGE.TABLE_OPTIMA_FEATURES o
+    ON c.database_name = o.database_name
+   AND c.schema_name = o.schema_name
+   AND c.table_name = o.table_name;
+
+
+-- ----------------------------------------------------------------------------
+-- 4G. Plan — Budget Burn-Down, Guardrails, Velocity, Anomalies & Forecast (5 Views)
+-- ----------------------------------------------------------------------------
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_BUDGET_BURNDOWN
+-- Consumed In: Overview -> Advanced & Plan -> Budget & Plan -> Forecast
+-- Metrics    : Current-month daily & cumulative MTD credits, avg daily burn rate, days remaining, EOM projection
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_BUDGET_BURNDOWN(
+	USAGE_DATE,
+	DAILY_CREDITS,
+	MTD_CREDITS,
+	DAY_NUMBER,
+	DAYS_IN_MONTH,
+	DAYS_REMAINING,
+	AVG_DAILY_RATE,
+	PROJECTED_EOM
+) as
+WITH daily_spend AS (
+    SELECT 
+        DATE_TRUNC('day', start_time)::DATE AS usage_date,
+        SUM(credits_used) AS daily_credits
+    FROM SNOWFLAKE.ACCOUNT_USAGE.METERING_HISTORY
+    WHERE start_time >= DATE_TRUNC('month', CURRENT_DATE())
+    GROUP BY 1
+),
+running AS (
+    SELECT 
+        usage_date,
+        ROUND(daily_credits, 2) AS daily_credits,
+        ROUND(SUM(daily_credits) OVER (ORDER BY usage_date), 2) AS mtd_credits,
+        ROW_NUMBER() OVER (ORDER BY usage_date) AS day_number
+    FROM daily_spend
+)
+SELECT 
+    usage_date,
+    daily_credits,
+    mtd_credits,
+    day_number,
+    DAY(LAST_DAY(CURRENT_DATE())) AS days_in_month,
+    DAY(LAST_DAY(CURRENT_DATE())) - day_number AS days_remaining,
+    ROUND(mtd_credits / NULLIF(day_number, 0), 4) AS avg_daily_rate,
+    ROUND(mtd_credits / NULLIF(day_number, 0) * DAY(LAST_DAY(CURRENT_DATE())), 2) AS projected_eom
+FROM running;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_BUDGET_BURN_RATE
+-- Consumed In: Plan -> Budget Burn-Down
+-- Metrics    : 90-day daily & monthly cumulative burn trajectory and projected EOM credits
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_BUDGET_BURN_RATE(
+	USAGE_DATE,
+	DAILY_CREDITS,
+	MTD_CREDITS,
+	DAYS_ELAPSED,
+	DAYS_IN_MONTH,
+	PROJECTED_EOM_CREDITS
+) as WITH daily_spend AS ( SELECT DATE_TRUNC('day', start_time)::DATE AS usage_date, SUM(credits_used) AS daily_credits FROM SNOWFLAKE.ACCOUNT_USAGE.METERING_HISTORY WHERE start_time >= DATE_TRUNC('month', CURRENT_DATE()) GROUP BY 1 ) SELECT usage_date, ROUND(daily_credits, 2) AS daily_credits, ROUND(SUM(daily_credits) OVER (ORDER BY usage_date), 2) AS mtd_credits, DAYOFMONTH(CURRENT_DATE()) AS days_elapsed, DAY(LAST_DAY(CURRENT_DATE())) AS days_in_month, ROUND(SUM(daily_credits) OVER (ORDER BY usage_date) / DAYOFMONTH(usage_date) * DAY(LAST_DAY(CURRENT_DATE())), 2) AS projected_eom_credits FROM daily_spend;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_GOVERNANCE_GUARDRAILS
+-- Consumed In: Overview (Decision Triggers) & Plan -> Budget
+-- Metrics    : Configured Snowflake Budgets & Resource Monitors quota, % used, suspend threshold, DO / DO NOT alerts
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_GOVERNANCE_GUARDRAILS(
+	GUARDRAIL_TYPE,
+	NAME,
+	CREDIT_QUOTA,
+	USED_CREDITS,
+	PCT_USED,
+	SUSPEND_AT_PCT,
+	ACTION_RECOMMENDATION
+) as
+SELECT
+    'BUDGET' AS guardrail_type,
+    budget_name AS name,
+    credit_limit::FLOAT AS credit_quota,
+    current_month_spending::FLOAT AS used_credits,
+    ROUND(DIV0NULL(current_month_spending * 100.0, credit_limit), 1) AS pct_used,
+    NULL::NUMBER AS suspend_at_pct,
+    CASE
+        WHEN DIV0NULL(current_month_spending * 100.0, credit_limit) >= 90
+            THEN 'DO review top spenders immediately — budget >90% consumed'
+        ELSE 'OK — within monthly budget pace'
+    END AS action_recommendation
+FROM SNOWFLAKE.ACCOUNT_USAGE.BUDGET_DETAILS
+UNION ALL
+SELECT
+    'RESOURCE_MONITOR' AS guardrail_type,
+    name,
+    TRY_TO_DOUBLE(credit_quota::VARCHAR) AS credit_quota,
+    TRY_TO_DOUBLE(used_credits::VARCHAR) AS used_credits,
+    ROUND(DIV0NULL(TRY_TO_DOUBLE(used_credits::VARCHAR) * 100.0, TRY_TO_DOUBLE(credit_quota::VARCHAR)), 1) AS pct_used,
+    suspend AS suspend_at_pct,
+    CASE
+        WHEN suspend IS NULL AND suspend_immediate IS NULL
+            THEN 'DO NOT leave Resource Monitor notify-only — add SUSPEND threshold to stop runaway spend'
+        ELSE 'OK — hard suspend configured at ' || COALESCE(suspend, suspend_immediate) || '%'
+    END AS action_recommendation
+FROM SNOWFLAKE.ACCOUNT_USAGE.RESOURCE_MONITORS;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_COST_VELOCITY
+-- Consumed In: Plan -> Cost Velocity
+-- Metrics    : Service-level daily credit velocity vs 7-day rolling average, acceleration, and SPIKE/DRIFT status
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_COST_VELOCITY(
+	USAGE_DATE,
+	SERVICE_TYPE,
+	DAILY_CREDITS,
+	ROLLING_AVG_7D,
+	VELOCITY,
+	ACCELERATION,
+	DRIFT_STATUS
+) as
+WITH daily_credits AS (
+    SELECT 
+        DATE_TRUNC('day', start_time)::DATE AS usage_date,
+        service_type,
+        SUM(credits_used) AS daily_credits
+    FROM SNOWFLAKE.ACCOUNT_USAGE.METERING_HISTORY
+    WHERE start_time >= DATEADD(DAY, -60, CURRENT_DATE())
+    GROUP BY 1, 2
+),
+with_velocity AS (
+    SELECT *,
+        AVG(daily_credits) OVER (PARTITION BY service_type ORDER BY usage_date ROWS BETWEEN 7 PRECEDING AND 1 PRECEDING) AS avg_7d_prior,
+        AVG(daily_credits) OVER (PARTITION BY service_type ORDER BY usage_date ROWS BETWEEN 14 PRECEDING AND 8 PRECEDING) AS avg_prior_week,
+        LAG(daily_credits, 1) OVER (PARTITION BY service_type ORDER BY usage_date) AS prev_day
+    FROM daily_credits
+)
+SELECT 
+    usage_date,
+    service_type,
+    ROUND(daily_credits, 4) AS daily_credits,
+    ROUND(avg_7d_prior, 4) AS rolling_avg_7d,
+    ROUND(daily_credits - COALESCE(avg_7d_prior, daily_credits), 4) AS velocity,
+    ROUND((avg_7d_prior - COALESCE(avg_prior_week, avg_7d_prior)), 4) AS acceleration,
+    CASE 
+        WHEN daily_credits > avg_7d_prior * 2 AND avg_7d_prior > 0 THEN 'SPIKE'
+        WHEN avg_7d_prior > avg_prior_week * 1.5 AND avg_prior_week > 0 THEN 'ACCELERATING'
+        WHEN avg_7d_prior < avg_prior_week * 0.5 AND avg_prior_week > 0 THEN 'DECELERATING'
+        ELSE 'STABLE'
+    END AS drift_status
+FROM with_velocity
+WHERE usage_date >= DATEADD(DAY, -30, CURRENT_DATE());
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_COST_ANOMALIES
+-- Consumed In: Overview & Plan -> Cost Anomalies
+-- Metrics    : Warehouse daily z-score outlier detection vs 14-day rolling mean/stddev (ANOMALY / ELEVATED / NORMAL)
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_COST_ANOMALIES(
+	WAREHOUSE_NAME,
+	USAGE_DATE,
+	DAILY_CREDITS,
+	AVG_14D,
+	STDDEV_14D,
+	Z_SCORE,
+	ANOMALY_FLAG
+) as WITH daily AS ( SELECT DATE_TRUNC('day', start_time)::DATE AS usage_date, warehouse_name, SUM(credits_used) AS daily_credits FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY WHERE start_time >= DATEADD(DAY, -60, CURRENT_DATE()) GROUP BY 1, 2 ), stats AS ( SELECT warehouse_name, usage_date, daily_credits, AVG(daily_credits) OVER (PARTITION BY warehouse_name ORDER BY usage_date ROWS BETWEEN 14 PRECEDING AND 1 PRECEDING) AS avg_14d, STDDEV(daily_credits) OVER (PARTITION BY warehouse_name ORDER BY usage_date ROWS BETWEEN 14 PRECEDING AND 1 PRECEDING) AS stddev_14d FROM daily ) SELECT *, ROUND((daily_credits - avg_14d) / NULLIF(stddev_14d, 0), 2) AS z_score, CASE WHEN (daily_credits - avg_14d) / NULLIF(stddev_14d, 0) > 2 THEN 'SPIKE' WHEN (daily_credits - avg_14d) / NULLIF(stddev_14d, 0) < -2 THEN 'DROP' ELSE 'NORMAL' END AS anomaly_flag FROM stats WHERE usage_date >= DATEADD(DAY, -30, CURRENT_DATE());
+
+
+-- ----------------------------------------------------------------------------
+-- 5. Registered / Supporting / ML Training / Legacy Views in Schema (5 Views)
+-- ----------------------------------------------------------------------------
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_COST_SUMMARY_USD
+-- Consumed In: Registered in ALLOWED_VIEWS & RANGED_VIEWS
+-- Metrics    : Daily service credits with fixed $3.00/credit baseline USD estimate
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_COST_SUMMARY_USD(
+	USAGE_DATE,
+	SERVICE_TYPE,
+	CREDITS,
+	ESTIMATED_USD
+) as
+WITH params AS (SELECT 3.00 AS credit_price_usd)
+SELECT
+    DATE_TRUNC('day', m.start_time)::DATE AS usage_date,
+    m.service_type,
+    ROUND(SUM(m.credits_used), 2) AS credits,
+    ROUND(SUM(m.credits_used) * p.credit_price_usd, 2) AS estimated_usd
+FROM SNOWFLAKE.ACCOUNT_USAGE.METERING_HISTORY m
+CROSS JOIN params p
+WHERE m.start_time >= DATEADD(DAY, -365, CURRENT_DATE())
+GROUP BY DATE_TRUNC('day', m.start_time), m.service_type, p.credit_price_usd;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_USER_TOTAL_COST
+-- Consumed In: Registered in RANGED_VIEWS (depends on VW_AI_USER_ATTRIBUTION)
+-- Metrics    : Closed-day reconciliation tying per-user Compute + Cloud Services + AI credits to total account billing
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_USER_TOTAL_COST(
+	USAGE_DATE,
+	USER_NAME,
+	COST_TYPE,
+	COMPUTE_CREDITS,
+	CLOUD_SERVICES_CREDITS,
+	AI_CREDITS,
+	TOTAL_CREDITS
+) as
+WITH tot AS (
+    SELECT usage_date, SUM(credits_used) AS account_credits
+    FROM SNOWFLAKE.ACCOUNT_USAGE.METERING_DAILY_HISTORY
+    WHERE usage_date >= DATEADD(DAY, -365, CURRENT_DATE())
+      AND usage_date < CURRENT_DATE()   -- today's bill is still open
+    GROUP BY usage_date
+),
+parts AS (
+    SELECT DATE_TRUNC('day', start_time)::DATE AS usage_date, user_name,
+           credits_attributed_compute + COALESCE(credits_used_query_acceleration, 0) AS compute_c,
+           0 AS cs_c, 0 AS ai_c
+    FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_ATTRIBUTION_HISTORY
+    WHERE start_time >= DATEADD(DAY, -365, CURRENT_DATE())
+    UNION ALL
+    SELECT DATE_TRUNC('day', start_time)::DATE, user_name, 0, credits_used_cloud_services, 0
+    FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+    WHERE start_time >= DATEADD(DAY, -365, CURRENT_DATE()) AND credits_used_cloud_services > 0
+    UNION ALL
+    SELECT usage_date, user_name, 0, 0, credits
+    FROM ECOMMERCE_DEV.COST_ANALYTICS.VW_AI_USER_ATTRIBUTION
+    WHERE usage_date >= DATEADD(DAY, -365, CURRENT_DATE())
+),
+users AS (
+    SELECT p.usage_date, COALESCE(NULLIF(TRIM(p.user_name), ''), 'UNKNOWN') AS user_name,
+           SUM(p.compute_c) AS compute_c, SUM(p.cs_c) AS cs_c, SUM(p.ai_c) AS ai_c
+    FROM parts p
+    JOIN tot t ON t.usage_date = p.usage_date   -- only days the bill has closed, so totals tie out
+    GROUP BY 1, 2
+),
+user_day AS (
+    SELECT usage_date, SUM(compute_c + cs_c + ai_c) AS user_credits FROM users GROUP BY 1
+)
+SELECT usage_date, user_name, 'USER',
+       ROUND(compute_c, 6), ROUND(cs_c, 6), ROUND(ai_c, 6), ROUND(compute_c + cs_c + ai_c, 6)
+FROM users
+UNION ALL
+SELECT t.usage_date, 'UNATTRIBUTED (platform)', 'UNATTRIBUTED', 0, 0, 0,
+       ROUND(t.account_credits - COALESCE(u.user_credits, 0), 6)
+FROM tot t
+LEFT JOIN user_day u ON u.usage_date = t.usage_date;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_FORECAST_TRAINING
+-- Consumed In: Supporting ML Training View (depends on VW_WAREHOUSE_DAILY)
+-- Metrics    : Clean daily warehouse credit time series used to train Snowflake ML Forecast models
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_FORECAST_TRAINING(
+	USAGE_DATE,
+	CREDITS_USED
+) as
+SELECT
+    TRY_TO_DATE(REPLACE(USAGE_DATE, '"', '')) AS USAGE_DATE,
+    SUM(CREDITS_USED) AS CREDITS_USED
+FROM ECOMMERCE_DEV.COST_ANALYTICS.VW_WAREHOUSE_DAILY
+GROUP BY TRY_TO_DATE(REPLACE(USAGE_DATE, '"', ''))
+HAVING TRY_TO_DATE(REPLACE(USAGE_DATE, '"', '')) IS NOT NULL
+ORDER BY 1;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_MONTHLY_TRENDS
+-- Consumed In: Supporting Historical View in COST_ANALYTICS
+-- Metrics    : Monthly credit rollup by service type over trailing 365 days
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_MONTHLY_TRENDS(
+	MONTH_START,
+	SERVICE_TYPE,
+	CREDITS_USED
+) as
+SELECT
+    DATE_TRUNC('month', start_time)::DATE AS month_start,
+    service_type,
+    ROUND(SUM(credits_used), 2) AS credits_used
+FROM SNOWFLAKE.ACCOUNT_USAGE.METERING_HISTORY
+WHERE start_time >= DATEADD(MONTH, -12, CURRENT_DATE())
+GROUP BY DATE_TRUNC('month', start_time), service_type;
+
+-- View       : ECOMMERCE_DEV.COST_ANALYTICS.VW_CONTAINER_COSTS
+-- Consumed In: Supporting / Legacy SPCS View in COST_ANALYTICS
+-- Metrics    : Daily SPCS compute pool & application credit summary (superseded in UI by VW_SPCS_SERVICE_COSTS)
+create or replace view ECOMMERCE_DEV.COST_ANALYTICS.VW_CONTAINER_COSTS(
+	COMPUTE_POOL_NAME,
+	APPLICATION_NAME,
+	USAGE_DATE,
+	TOTAL_CREDITS,
+	USAGE_HOURS,
+	AVG_CREDITS_PER_HOUR
+) as
+SELECT
+    compute_pool_name,
+    application_name,
+    DATE_TRUNC('day', start_time)::DATE AS usage_date,
+    ROUND(SUM(credits_used), 2) AS total_credits,
+    COUNT(*) AS usage_hours,
+    ROUND(AVG(credits_used), 4) AS avg_credits_per_hour
+FROM SNOWFLAKE.ACCOUNT_USAGE.SNOWPARK_CONTAINER_SERVICES_HISTORY
+WHERE start_time >= DATEADD(DAY, -90, CURRENT_DATE())
+GROUP BY compute_pool_name, application_name, DATE_TRUNC('day', start_time);
+
+-- ============================================================================
+-- SECTION 6: CORTEX ANALYST / SNOWFLAKE INTELLIGENCE SEMANTIC VIEW
+-- Object: ECOMMERCE_DEV.COST_ANALYTICS.SNOWFLAKE_USAGE_COST
+-- ============================================================================
+
+create or replace semantic view ECOMMERCE_DEV.COST_ANALYTICS.SNOWFLAKE_USAGE_COST
+	tables (
+		SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY comment='Represents hourly credit consumption for virtual warehouses in the account over the last 365 days. Grain: one row per warehouse per hour. Used for tracking warehouse-level compute and cloud services credit usage over time.',
+		SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY primary key (QUERY_ID) comment='Represents individual SQL statements executed in the account over the last 365 days. Grain: one row per query execution identified by QUERY_ID. Used for analyzing query performance, execution status, data scanned, queuing latency, and user or warehouse workload patterns, and links to QUERY_METERING_HISTORY on QUERY_ID.',
+		SNOWFLAKE.ACCOUNT_USAGE.QUERY_METERING_HISTORY comment='Represents hourly credit usage attributed to individual queries over the last 365 days. Grain: one row per query per metering hour. Used for attributing warehouse compute and cloud services credits to specific queries, users, roles, and query tags, and links to QUERY_HISTORY on QUERY_ID.',
+		SNOWFLAKE.ACCOUNT_USAGE.METERING_DAILY_HISTORY comment='Represents daily account-level credit consumption and cloud services rebates by service type over the last 365 days. Grain: one row per service type per usage date. Used for reconciling daily credits used against net credits billed after the 10% daily cloud services adjustment.',
+		SNOWFLAKE.ACCOUNT_USAGE.METERING_HISTORY comment='Represents hourly credit consumption across all Snowflake service types (warehouses, serverless tasks, pipes, auto-clustering, and AI services) over the last 365 days. Grain: one row per service entity per hour. Used for granular hourly service-type cost analysis and throughput tracking.'
+	)
+	relationships (
+		QUERY_METERING_HISTORY_TO_QUERY_HISTORY as QUERY_METERING_HISTORY(QUERY_ID) references QUERY_HISTORY(QUERY_ID)
+	)
+	facts (
+		WAREHOUSE_METERING_HISTORY.CREDITS_USED as CREDITS_USED comment='Total credits consumed by the warehouse during the hour, equal to the sum of compute credits and cloud services credits prior to the daily cloud services rebate.',
+		WAREHOUSE_METERING_HISTORY.CREDITS_USED_COMPUTE as CREDITS_USED_COMPUTE comment='Credits consumed by virtual warehouse compute resources during the metering hour, billed in credits.',
+		WAREHOUSE_METERING_HISTORY.CREDITS_USED_CLOUD_SERVICES as CREDITS_USED_CLOUD_SERVICES comment='Credits consumed by cloud services operations associated with the warehouse during the metering hour, prior to the daily 10% adjustment.',
+		WAREHOUSE_METERING_HISTORY.CREDITS_ATTRIBUTED_COMPUTE_QUERIES as CREDITS_ATTRIBUTED_COMPUTE_QUERIES comment='Portion of warehouse compute credits during the hour directly attributed to individual queries executed on the warehouse.',
+		QUERY_HISTORY.CREDITS_USED_CLOUD_SERVICES as CREDITS_USED_CLOUD_SERVICES comment='Cloud services credits consumed directly by the statement before applying the daily 10% cloud services adjustment.',
+		QUERY_HISTORY.TOTAL_ELAPSED_TIME as TOTAL_ELAPSED_TIME comment='Total wall-clock duration of the statement in milliseconds, including compilation, queuing, and execution time.',
+		QUERY_HISTORY.BYTES_SCANNED as BYTES_SCANNED comment='Total number of bytes scanned from storage and cache by the statement. Used to measure query data volume.',
+		QUERY_HISTORY.ROWS_PRODUCED as ROWS_PRODUCED comment='Number of result rows returned or affected by the SQL statement.',
+		QUERY_HISTORY.COMPILATION_TIME as COMPILATION_TIME comment='Time spent compiling and planning the SQL statement in milliseconds.',
+		QUERY_HISTORY.EXECUTION_TIME as EXECUTION_TIME comment='Time spent actively executing the query plan on compute resources in milliseconds.',
+		QUERY_HISTORY.QUEUED_PROVISIONING_TIME as QUEUED_PROVISIONING_TIME comment='Time in milliseconds the statement waited in the warehouse queue while compute resources were provisioning or resuming.',
+		QUERY_HISTORY.QUEUED_OVERLOAD_TIME as QUEUED_OVERLOAD_TIME comment='Time in milliseconds the statement waited in the warehouse queue due to concurrent query overload on the warehouse.',
+		QUERY_HISTORY.FAILED_QUERIES labels = (filter) as EXECUTION_STATUS != 'SUCCESS' comment='Filters query history to statements whose execution status is not SUCCESS (such as FAIL or INCIDENT).',
+		QUERY_HISTORY.USER_GENERATED_QUERIES labels = (filter) as WAREHOUSE_NAME IS NOT NULL comment='Filters query history to statements that executed on a virtual warehouse, excluding metadata-only statements.',
+		QUERY_METERING_HISTORY.CREDITS_USED_COMPUTE as CREDITS_USED_COMPUTE comment='Virtual warehouse compute credits attributed to the query within the metering hour.',
+		QUERY_METERING_HISTORY.CREDITS_USED_CLOUD_SERVICES as CREDITS_USED_CLOUD_SERVICES comment='Cloud services credits attributed to the query within the metering hour prior to the daily adjustment.',
+		QUERY_METERING_HISTORY.CREDITS_USED as CREDITS_USED comment='Total credits attributed to the query within the metering hour, combining compute and cloud services credits.',
+		METERING_DAILY_HISTORY.CREDITS_USED_COMPUTE as CREDITS_USED_COMPUTE comment='Daily credits consumed by virtual warehouses and serverless compute resources for the service type.',
+		METERING_DAILY_HISTORY.CREDITS_USED_CLOUD_SERVICES as CREDITS_USED_CLOUD_SERVICES comment='Daily credits consumed by cloud services operations for the service type before applying the daily rebate.',
+		METERING_DAILY_HISTORY.CREDITS_USED as CREDITS_USED comment='Total daily unadjusted credits consumed by the service type, equal to compute credits plus cloud services credits.',
+		METERING_DAILY_HISTORY.CREDITS_ADJUSTMENT_CLOUD_SERVICES as CREDITS_ADJUSTMENT_CLOUD_SERVICES comment='Daily cloud services credit rebate (recorded as a negative number) up to 10% of daily compute credits.',
+		METERING_DAILY_HISTORY.CREDITS_BILLED as CREDITS_BILLED comment='Net daily credits billed for the service type after applying the cloud services credit adjustment.',
+		METERING_HISTORY.CREDITS_USED_COMPUTE as CREDITS_USED_COMPUTE comment='Compute credits consumed by the service entity during the metering hour.',
+		METERING_HISTORY.CREDITS_USED_CLOUD_SERVICES as CREDITS_USED_CLOUD_SERVICES comment='Cloud services credits consumed by the service entity during the metering hour before daily adjustment.',
+		METERING_HISTORY.CREDITS_USED as CREDITS_USED comment='Total unadjusted credits consumed by the service entity during the metering hour, equal to compute plus cloud services credits.',
+		METERING_HISTORY.BYTES as BYTES comment='Number of bytes processed during the hour for data-movement or maintenance services such as auto-clustering or Snowpipe.',
+		METERING_HISTORY._ROWS as "ROWS" comment='Number of rows processed during the hour for services such as auto-clustering or Snowpipe.',
+		METERING_HISTORY.FILES as FILES comment='Number of files loaded during the hour when SERVICE_TYPE is PIPE.'
+	)
+	dimensions (
+		WAREHOUSE_METERING_HISTORY.WAREHOUSE_ID as WAREHOUSE_ID comment='Unique system-generated identifier for the virtual warehouse. Used to join or group warehouse metering records across warehouse renames.',
+		WAREHOUSE_METERING_HISTORY.WAREHOUSE_NAME as WAREHOUSE_NAME comment='Name of the virtual warehouse that consumed credits during the metering hour. Used to segment credit consumption by warehouse.',
+		WAREHOUSE_METERING_HISTORY.START_TIME as START_TIME comment='Timestamp marking the beginning of the one-hour warehouse metering window in the local time zone. Used as the primary time reference for hourly warehouse credit trends.',
+		WAREHOUSE_METERING_HISTORY.END_TIME as END_TIME comment='Timestamp marking the end of the one-hour warehouse metering window in the local time zone.',
+		QUERY_HISTORY.QUERY_ID as QUERY_ID comment='Unique system-generated identifier for each executed SQL statement. Serves as the primary key for query-level analysis and joins to query metering records.',
+		QUERY_HISTORY.QUERY_TEXT as QUERY_TEXT comment='Full SQL statement text executed by the query, truncated at 100,000 characters. Used to inspect statement logic and patterns.',
+		QUERY_HISTORY.DATABASE_NAME as DATABASE_NAME comment='Name of the active session database in context when the query was compiled. Used to segment query activity by database.',
+		QUERY_HISTORY.SCHEMA_NAME as SCHEMA_NAME comment='Name of the active session schema in context when the query was compiled. Used to segment query activity by schema.',
+		QUERY_HISTORY.QUERY_TYPE as QUERY_TYPE comment='Category of SQL statement executed, such as SELECT, INSERT, UPDATE, DELETE, COPY, or DDL. Used to filter and group workload by statement type.',
+		QUERY_HISTORY.USER_NAME as USER_NAME comment='Login name of the user who issued the query. Used to attribute query volume and runtime to individual users.',
+		QUERY_HISTORY.ROLE_NAME as ROLE_NAME comment='Active primary role in the session when the query executed. Used to analyze workload by security role.',
+		QUERY_HISTORY.WAREHOUSE_ID as WAREHOUSE_ID comment='Internal system-generated identifier for the virtual warehouse that executed the query.',
+		QUERY_HISTORY.WAREHOUSE_NAME as WAREHOUSE_NAME comment='Name of the virtual warehouse on which the query executed. Null for metadata-only or cloud-services-only statements.',
+		QUERY_HISTORY.WAREHOUSE_SIZE as WAREHOUSE_SIZE comment='T-shirt size of the virtual warehouse when the statement executed, such as X-Small, Small, Medium, Large, or X-Large. Used to analyze workload distribution by warehouse size.',
+		QUERY_HISTORY.WAREHOUSE_TYPE as WAREHOUSE_TYPE comment='Type of virtual warehouse on which the statement executed, such as STANDARD or SNOWPARK-OPTIMIZED.',
+		QUERY_HISTORY.QUERY_TAG as QUERY_TAG comment='Optional session tag string attached to the statement via the QUERY_TAG parameter. Used for workload attribution and chargeback grouping.',
+		QUERY_HISTORY.EXECUTION_STATUS as EXECUTION_STATUS comment='Completion state of the query execution. Allowed values are SUCCESS, FAIL, and INCIDENT.',
+		QUERY_HISTORY.ERROR_CODE as ERROR_CODE comment='Numeric error code returned when a query fails. Null when EXECUTION_STATUS is SUCCESS.',
+		QUERY_HISTORY.ERROR_MESSAGE as ERROR_MESSAGE comment='Diagnostic error message returned when a query fails. Null when EXECUTION_STATUS is SUCCESS.',
+		QUERY_HISTORY.START_TIME as START_TIME comment='Timestamp when the SQL statement started execution in the local time zone. Used as the primary time dimension for query volume and latency trends.',
+		QUERY_HISTORY.END_TIME as END_TIME comment='Timestamp when the SQL statement finished execution in the local time zone.',
+		QUERY_METERING_HISTORY.QUERY_ID as QUERY_ID comment='Unique identifier of the SQL statement to which the credits are attributed. Links directly to QUERY_HISTORY.',
+		QUERY_METERING_HISTORY.WAREHOUSE_ID as WAREHOUSE_ID comment='System-generated identifier of the virtual warehouse on which the query consumed credits.',
+		QUERY_METERING_HISTORY.WAREHOUSE_NAME as WAREHOUSE_NAME comment='Name of the virtual warehouse on which the query consumed credits.',
+		QUERY_METERING_HISTORY.USER_ID as USER_ID comment='System-generated identifier of the user who executed the query.',
+		QUERY_METERING_HISTORY.USER_NAME as USER_NAME comment='Name of the user who executed the query. Used for per-user credit attribution.',
+		QUERY_METERING_HISTORY.ROLE_NAME as ROLE_NAME comment='Active role in the session when the query executed. Used for role-based credit chargeback.',
+		QUERY_METERING_HISTORY.QUERY_HASH as QUERY_HASH comment='Canonical hash of the SQL text, allowing recurring queries with identical structure to be grouped together.',
+		QUERY_METERING_HISTORY.QUERY_TAG as QUERY_TAG comment='Session query tag attached to the statement. Used to attribute query credits to applications, teams, or pipelines.',
+		QUERY_METERING_HISTORY.QUERY_METERING_HOUR as QUERY_METERING_HOUR comment='Beginning timestamp of the one-hour metering bucket in which the query consumed credits.',
+		QUERY_METERING_HISTORY.QUERY_START_TIME as QUERY_START_TIME comment='Timestamp when the attributed query began execution.',
+		QUERY_METERING_HISTORY.QUERY_END_TIME as QUERY_END_TIME comment='Timestamp when the attributed query completed execution.',
+		METERING_DAILY_HISTORY.SERVICE_TYPE as SERVICE_TYPE comment='Category of Snowflake service consuming credits, such as WAREHOUSE_METERING, PIPE, AUTO_CLUSTERING, SERVERLESS_TASK, or AI_SERVICES. Used to break down daily spend by service.',
+		METERING_DAILY_HISTORY.USAGE_DATE as USAGE_DATE comment='Calendar date when the credit usage occurred. Used as the primary date dimension for daily billed credit reporting.',
+		METERING_HISTORY.SERVICE_TYPE as SERVICE_TYPE comment='Category of Snowflake service consuming credits during the hour, such as WAREHOUSE_METERING, PIPE, AUTO_CLUSTERING, or SERVERLESS_TASK.',
+		METERING_HISTORY.ENTITY_ID as ENTITY_ID comment='Internal system-generated identifier for the metered service entity (such as warehouse ID or pipe ID).',
+		METERING_HISTORY.ENTITY_TYPE as ENTITY_TYPE comment='Type of metered resource entity associated with the hourly usage record.',
+		METERING_HISTORY.NAME as NAME comment='Name of the metered resource or service instance (such as the warehouse name or pipe name).',
+		METERING_HISTORY.START_TIME as START_TIME comment='Timestamp marking the start of the one-hour service metering window in the local time zone.',
+		METERING_HISTORY.END_TIME as END_TIME comment='Timestamp marking the end of the one-hour service metering window in the local time zone.'
+	)
+	metrics (
+		WAREHOUSE_METERING_HISTORY.TOTAL_WAREHOUSE_CREDITS as SUM(CREDITS_USED) comment='Total credits consumed by virtual warehouses (compute plus cloud services before daily adjustment), aggregated via SUM.',
+		WAREHOUSE_METERING_HISTORY.TOTAL_WAREHOUSE_COMPUTE_CREDITS as SUM(CREDITS_USED_COMPUTE) comment='Total compute credits consumed by virtual warehouses, aggregated via SUM.',
+		QUERY_HISTORY.COUNT_WAREHOUSE_ID as COUNT(WAREHOUSE_ID) comment='Count of query executions with an assigned warehouse ID. Suggested from recent account query history to analyze warehouse utilization across queries.',
+		QUERY_HISTORY.TOTAL_QUERIES as COUNT(QUERY_ID) comment='Total number of SQL statements executed. Aggregated using COUNT across all query dimensions.',
+		QUERY_HISTORY.AVG_ELAPSED_TIME_MS as AVG(TOTAL_ELAPSED_TIME) comment='Average query wall-clock duration in milliseconds across executed statements.',
+		QUERY_METERING_HISTORY.TOTAL_QUERY_CREDITS as SUM(CREDITS_USED) comment='Total credits attributed directly to individual SQL queries, aggregated via SUM.',
+		METERING_DAILY_HISTORY.TOTAL_CREDITS_BILLED as SUM(CREDITS_BILLED) comment='Total net daily credits billed across services after the 10% daily cloud services rebate, aggregated via SUM.',
+		METERING_HISTORY.TOTAL_SERVICE_CREDITS as SUM(CREDITS_USED) comment='Total hourly credits consumed across all Snowflake service types, aggregated via SUM.'
+	)
+	comment='This semantic view supports Snowflake account usage, credit consumption, warehouse metering, and query performance analytics. It models activity across query-level execution, query-attributed credits, hourly warehouse metering, hourly service-level metering, and daily billed credit summaries over the trailing 365 days. It enables analysis of compute and cloud services credit consumption, warehouse utilization, query latency, queuing, and service-level cost attribution. It excludes organization-wide cross-account currency billing and storage capacity history.'
+	ai_verified_queries (
+		TOTAL_CREDITS_BY_WAREHOUSE AS ( 
+QUESTION 'What is the total credit usage by warehouse?' 
+VERIFIED_AT 1794235450
+ONBOARDING_QUESTION true
+SQL 'SELECT WAREHOUSE_NAME, SUM(CREDITS_USED) AS TOTAL_CREDITS_USED, SUM(CREDITS_USED_COMPUTE) AS COMPUTE_CREDITS, SUM(CREDITS_USED_CLOUD_SERVICES) AS CLOUD_SERVICES_CREDITS FROM WAREHOUSE_METERING_HISTORY GROUP BY WAREHOUSE_NAME ORDER BY TOTAL_CREDITS_USED DESC'),
+		DAILY_CREDITS_BILLED_BY_SERVICE AS ( 
+QUESTION 'What are the daily billed credits by service type?' 
+VERIFIED_AT 1794235450
+ONBOARDING_QUESTION true
+SQL 'SELECT USAGE_DATE, SERVICE_TYPE, SUM(CREDITS_BILLED) AS TOTAL_CREDITS_BILLED, SUM(CREDITS_USED) AS TOTAL_CREDITS_USED FROM METERING_DAILY_HISTORY GROUP BY USAGE_DATE, SERVICE_TYPE ORDER BY USAGE_DATE DESC, TOTAL_CREDITS_BILLED DESC'),
+		QUERY_COUNT_BY_USER_AND_STATUS AS ( 
+QUESTION 'How many queries did each user run by execution status?' 
+VERIFIED_AT 1794235450
+ONBOARDING_QUESTION true
+SQL 'SELECT USER_NAME, EXECUTION_STATUS, COUNT(QUERY_ID) AS QUERY_COUNT FROM QUERY_HISTORY GROUP BY USER_NAME, EXECUTION_STATUS ORDER BY QUERY_COUNT DESC'),
+		CREDITS_BY_USER_FROM_QUERY_METERING AS ( 
+QUESTION 'Which users consumed the most query credits?' 
+VERIFIED_AT 1794235450
+ONBOARDING_QUESTION false
+SQL 'SELECT USER_NAME, SUM(CREDITS_USED) AS TOTAL_QUERY_CREDITS FROM QUERY_METERING_HISTORY GROUP BY USER_NAME ORDER BY TOTAL_QUERY_CREDITS DESC'),
+		HOURLY_CREDITS_BY_SERVICE_TYPE AS ( 
+QUESTION 'What is the total credit usage by service type in metering history?' 
+VERIFIED_AT 1794235450
+ONBOARDING_QUESTION false
+SQL 'SELECT SERVICE_TYPE, SUM(CREDITS_USED) AS TOTAL_CREDITS FROM METERING_HISTORY GROUP BY SERVICE_TYPE ORDER BY TOTAL_CREDITS DESC')
+	)
+	with extension (CA='{"tables":[{"name":"WAREHOUSE_METERING_HISTORY","dimensions":[{"name":"WAREHOUSE_ID"},{"name":"WAREHOUSE_NAME"}],"facts":[{"name":"CREDITS_USED"},{"name":"CREDITS_USED_COMPUTE"},{"name":"CREDITS_USED_CLOUD_SERVICES"},{"name":"CREDITS_ATTRIBUTED_COMPUTE_QUERIES"}],"metrics":[{"name":"TOTAL_WAREHOUSE_CREDITS"},{"name":"TOTAL_WAREHOUSE_COMPUTE_CREDITS"}],"time_dimensions":[{"name":"START_TIME"},{"name":"END_TIME"}]},{"name":"QUERY_HISTORY","dimensions":[{"name":"QUERY_ID"},{"name":"QUERY_TEXT"},{"name":"DATABASE_NAME"},{"name":"SCHEMA_NAME"},{"name":"QUERY_TYPE"},{"name":"USER_NAME"},{"name":"ROLE_NAME"},{"name":"WAREHOUSE_ID"},{"name":"WAREHOUSE_NAME"},{"name":"WAREHOUSE_SIZE"},{"name":"WAREHOUSE_TYPE"},{"name":"QUERY_TAG"},{"name":"EXECUTION_STATUS"},{"name":"ERROR_CODE"},{"name":"ERROR_MESSAGE"}],"facts":[{"name":"CREDITS_USED_CLOUD_SERVICES"},{"name":"TOTAL_ELAPSED_TIME"},{"name":"BYTES_SCANNED"},{"name":"ROWS_PRODUCED"},{"name":"COMPILATION_TIME"},{"name":"EXECUTION_TIME"},{"name":"QUEUED_PROVISIONING_TIME"},{"name":"QUEUED_OVERLOAD_TIME"},{"name":"FAILED_QUERIES"},{"name":"USER_GENERATED_QUERIES"}],"metrics":[{"name":"COUNT_WAREHOUSE_ID"},{"name":"TOTAL_QUERIES"},{"name":"AVG_ELAPSED_TIME_MS"}],"time_dimensions":[{"name":"START_TIME"},{"name":"END_TIME"}]},{"name":"QUERY_METERING_HISTORY","dimensions":[{"name":"QUERY_ID"},{"name":"WAREHOUSE_ID"},{"name":"WAREHOUSE_NAME"},{"name":"USER_ID"},{"name":"USER_NAME"},{"name":"ROLE_NAME"},{"name":"QUERY_HASH"},{"name":"QUERY_TAG"}],"facts":[{"name":"CREDITS_USED_COMPUTE"},{"name":"CREDITS_USED_CLOUD_SERVICES"},{"name":"CREDITS_USED"}],"metrics":[{"name":"TOTAL_QUERY_CREDITS"}],"time_dimensions":[{"name":"QUERY_METERING_HOUR"},{"name":"QUERY_START_TIME"},{"name":"QUERY_END_TIME"}]},{"name":"METERING_DAILY_HISTORY","dimensions":[{"name":"SERVICE_TYPE"}],"facts":[{"name":"CREDITS_USED_COMPUTE"},{"name":"CREDITS_USED_CLOUD_SERVICES"},{"name":"CREDITS_USED"},{"name":"CREDITS_ADJUSTMENT_CLOUD_SERVICES"},{"name":"CREDITS_BILLED"}],"metrics":[{"name":"TOTAL_CREDITS_BILLED"}],"time_dimensions":[{"name":"USAGE_DATE"}]},{"name":"METERING_HISTORY","dimensions":[{"name":"SERVICE_TYPE"},{"name":"ENTITY_ID"},{"name":"ENTITY_TYPE"},{"name":"NAME"}],"facts":[{"name":"CREDITS_USED_COMPUTE"},{"name":"CREDITS_USED_CLOUD_SERVICES"},{"name":"CREDITS_USED"},{"name":"BYTES"},{"name":"_ROWS"},{"name":"FILES"}],"metrics":[{"name":"TOTAL_SERVICE_CREDITS"}],"time_dimensions":[{"name":"START_TIME"},{"name":"END_TIME"}]}],"relationships":[{"name":"QUERY_METERING_HISTORY_TO_QUERY_HISTORY","join_type":"left_outer"}]}');
+
+-- ============================================================================
+-- SECTION 7: STREAMLIT APPLICATION OBJECT
+-- Object: ECOMMERCE_DEV.COST_ANALYTICS.COST_ANALYTICS_DASHBOARD
+-- ============================================================================
+
+create or replace streamlit ECOMMERCE_DEV.COST_ANALYTICS.COST_ANALYTICS_DASHBOARD
+	from 'snow://workspace/\"USER$\".\"PUBLIC\".\"DEFAULT$\"/versions/live/cost-analytics-dashboard/'
+	main_file='streamlit_app.py'
+	runtime_name='SYSTEM$ST_CONTAINER_RUNTIME_PY3_11'
+	compute_pool=SYSTEM_COMPUTE_POOL_CPU
+	query_warehouse='SNOWFLAKE_LEARNING_WH'
+	comment='{"sourceWorkspaceUri":"workspace:/USER%2524.PUBLIC.DEFAULT%2524/cost-analytics-dashboard","sourceWorkspacePath":"/ws/USER%24/PUBLIC/DEFAULT%24/cost-analytics-dashboard/streamlit_app.py","sourceWorkspaceUserId":"RAHUL.P"}'
+	title='Cost & Performance Intelligence'
+	artifact_repositories=(snowflake.snowpark.pypi_shared_repository);
+
+-- ============================================================================
+-- SECTION 8: REFERENCE — DIRECT RUNTIME QUERIES EXECUTED BY streamlit_app.py
+-- (Executed dynamically by the app outside of persistent schema views)
+-- ============================================================================
+/*
+-- 1. Account & Edition Detection (_detect_account_profile):
+SELECT CURRENT_ACCOUNT() AS LOCATOR, CURRENT_ACCOUNT_NAME() AS NAME, CURRENT_REGION() AS REGION;
+SELECT ACCOUNT_LOCATOR, ACCOUNT_NAME, EDITION FROM SNOWFLAKE.ORGANIZATION_USAGE.ACCOUNTS WHERE ACCOUNT_LOCATOR = CURRENT_ACCOUNT() LIMIT 1;
+
+-- 2. Effective Credit Price & Contract Detection (_detect_account_profile):
+SELECT DATE, SERVICE_LEVEL, SERVICE_TYPE, RATING_TYPE, EFFECTIVE_RATE, CURRENCY, ACCOUNT_LOCATOR
+FROM SNOWFLAKE.ORGANIZATION_USAGE.RATE_SHEET_DAILY
+WHERE DATE >= DATEADD('day', -30, CURRENT_DATE()) AND ACCOUNT_LOCATOR = CURRENT_ACCOUNT() AND EFFECTIVE_RATE > 0
+ORDER BY DATE DESC LIMIT 80;
+
+SELECT ROUND(SUM(USAGE_IN_CURRENCY) / NULLIF(SUM(USAGE), 0), 4) AS RATE
+FROM SNOWFLAKE.ORGANIZATION_USAGE.USAGE_IN_CURRENCY_DAILY
+WHERE ACCOUNT_LOCATOR = CURRENT_ACCOUNT() AND USAGE_DATE >= DATEADD('day', -30, CURRENT_DATE()) AND USAGE > 0;
+
+SELECT COUNT(*) AS N FROM SNOWFLAKE.ORGANIZATION_USAGE.CONTRACT_ITEMS;
+
+-- 3. Role-Based Security Context (_read_user_security_context):
+SELECT CURRENT_USER() AS USER_NAME, CURRENT_ROLE() AS PRIMARY_ROLE, CURRENT_AVAILABLE_ROLES() AS ALL_ROLES;
+
+-- 4. Live Fleet & Container Status (render_containers & render_remediation):
+SHOW COMPUTE POOLS;
+SHOW SERVICES IN ACCOUNT;
+SHOW WAREHOUSES;
+*/
