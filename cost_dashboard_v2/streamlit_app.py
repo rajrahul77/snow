@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 SCHEMA = "ECOMMERCE_DEV.COST_ANALYTICS"
 CACHE_TTL = 600            # seconds; shared by every viewer of the app
 FAILURE_TTL = 60           # a failed source is retried after this many seconds
@@ -67,6 +67,7 @@ CSS = """
 .ci-empty b{color:inherit;display:block;margin-bottom:2px}
 .ci-mover{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid rgba(127,127,127,.15);font-size:.9rem}
 .ci-mover span:last-child{font-variant-numeric:tabular-nums;white-space:nowrap}
+.ci-alert{padding:7px 0;border-bottom:1px solid rgba(127,127,127,.15);font-size:.9rem;line-height:1.5}
 .ci-up{color:#c2410c}.ci-down{color:#15803d}
 @media (max-width:640px){.ci-title{font-size:1.3rem}.block-container{padding-left:.8rem;padding-right:.8rem}}
 </style>
@@ -887,7 +888,286 @@ def demo_catalog(today_iso):
             ses.append((d, u, app_, int(max(1, rng.normal(k, k * .3)))))
     cat["VW_LOGIN_HISTORY"] = pd.DataFrame(lg, columns=["USER_NAME", "LOGIN_DATE", "LOGIN_COUNT", "SUCCESSFUL_LOGINS", "FAILED_LOGINS", "UNIQUE_IPS"])
     cat["VW_CLIENT_SESSIONS"] = pd.DataFrame(ses, columns=["USAGE_DATE", "USER_NAME", "CLIENT_APPLICATION", "SESSION_COUNT"])
+    cat.update(_ai_layer_demo(rng, days, end, svc_series))
     return {k: _normalize(v) for k, v in cat.items()}
+
+
+# =============================================================================
+# Sample data for the AI spend view layer (VW_AI_APP_* and friends).
+# Built from the same Cortex series as the older AI views, so totals agree.
+# Story: a support agent loops 4 days ago, invoice extraction started 10 days
+# ago, Cortex Code keeps growing, product search runs without a user.
+# =============================================================================
+AI_SPEND_VIEWS = {  # view -> date column (None = snapshot). Registered in VIEWS below.
+    "VW_AI_APP_DAILY": "USAGE_DATE", "VW_AI_APP_MODEL_DAILY": "USAGE_DATE",
+    "VW_AI_APP_TOP_QUERIES": "USAGE_DATE", "VW_AI_DAILY_ANOMALIES": "USAGE_DATE",
+    "VW_AI_RECONCILIATION_DAILY": "USAGE_DATE", "VW_AI_NEW_AND_RISING_USERS": None,
+    "VW_AI_MTD_FORECAST": None, "VW_AI_SOURCE_STATUS": None, "VW_AI_CORTEX_CODE_USERS": None,
+}
+VIEWS.update(AI_SPEND_VIEWS)
+
+AI_APP_COLS = ["USAGE_DATE", "AI_PRODUCT", "COST_CLASS", "SERVICE_TYPE", "SURFACE", "USER_NAME", "USER_TYPE",
+               "DEPARTMENT", "USE_CASE", "USE_CASE_SOURCE", "BUSINESS_UNIT", "OBJECT_TYPE", "OBJECT_NAME",
+               "MODEL_NAME", "IS_USER_ATTRIBUTED", "AI_CREDITS", "AI_USD", "ML_COMPUTE_CREDITS", "TOKENS",
+               "REQUESTS", "PAGES", "QUERIES"]
+
+
+def _ai_layer_demo(rng, days, end, svc_series):
+    n = len(days)
+    fn, code = svc_series["AI_FUNCTIONS"], svc_series["CORTEX_CODE_SNOWSIGHT"]
+    search, agents = svc_series["CORTEX_SEARCH"], svc_series["CORTEX_AGENTS"]
+    ramp = lambda start: np.clip((np.arange(n) - (n - start)) / 21.0, 0, 1)  # usage starts `start` days ago, ramps over 3 weeks
+
+    # (product, class, service, surface, user, user_type, department, use case, source, object_type, object,
+    #  model, series, share, starts_days_ago, tokens_per_credit, requests_per_credit, pages_per_credit)
+    spec = [
+        ("AI Functions", "AI_SERVICE", "AI_FUNCTIONS", "SQL", "CORTEX_APP", "SERVICE", "Ecommerce", "Product review sentiment", "MAPPING_TABLE",
+         None, None, "llama3.1-70b", fn, .30, 400, 826_000, 0, 0),
+        ("AI Functions", "AI_SERVICE", "AI_FUNCTIONS", "SQL", "CORTEX_APP", "SERVICE", "Ecommerce", "Catalog enrichment", "QUERY_TAG_JSON",
+         None, None, "claude-sonnet-4-5", fn, .22, 400, 303_000, 0, 0),
+        ("AI Functions", "AI_SERVICE", "AI_FUNCTIONS", "SQL", "PRIYA.NAIR", "PERSON", "Data Science", "Support ticket triage", "MAPPING_TABLE",
+         None, None, "llama3.1-8b", fn, .14, 260, 2_900_000, 0, 0),
+        ("AI Functions", "AI_SERVICE", "AI_FUNCTIONS", "SQL", "DBT_SVC", "SERVICE", "Data Engineering", "AI enrichment in dbt models", "MAPPING_TABLE",
+         None, None, "snowflake-arctic-embed-l-v2.0", fn, .12, 400, 32_000_000, 0, 0),
+        ("AI Functions", "AI_SERVICE", "AI_FUNCTIONS", "SQL", "MAYA.R", "PERSON", "Analytics", "AI Functions - Analytics", "FALLBACK_PRODUCT_DEPARTMENT",
+         None, None, "claude-sonnet-4-5", fn, .10, 400, 303_000, 0, 0),
+        ("Document Processing", "AI_SERVICE", "AI_FUNCTIONS", "SQL", "AP_AUTOMATION_SVC", "SERVICE", "Finance", "Invoice extraction", "MAPPING_TABLE",
+         None, None, "arctic-extract", fn, .45, 10, 0, 0, 95),
+        ("Cortex Agents", "AI_SERVICE", "CORTEX_AGENTS", "Agent API", "SARAH.KIM", "PERSON", "Sales", "Sales copilot agent", "MAPPING_TABLE",
+         "AGENT", "SALES_ASSISTANT", "claude-sonnet-4-5", agents, .42, 150, 280_000, 22, 0),
+        ("Cortex Agents", "AI_SERVICE", "CORTEX_AGENTS", "Agent API", "MAYA.R", "PERSON", "Support", "Agent: SUPPORT_COPILOT", "OBJECT",
+         "AGENT", "SUPPORT_COPILOT", "claude-sonnet-4-5", agents, .38, 120, 280_000, 18, 0),
+        ("Snowflake Intelligence / CoWork", "AI_SERVICE", "SNOWFLAKE_COWORK", "Snowflake Intelligence", "CFO.OFFICE", "PERSON", "Finance",
+         "Revenue Q&A", "MAPPING_TABLE", "AGENT", "REVENUE_ANALYST", "claude-sonnet-4-5", agents, .35, 130, 260_000, 15, 0),
+        ("Snowflake Intelligence / CoWork", "AI_SERVICE", "SNOWFLAKE_COWORK", "Snowflake Intelligence", "SARAH.KIM", "PERSON", "Sales",
+         "Revenue Q&A", "MAPPING_TABLE", "AGENT", "REVENUE_ANALYST", "claude-sonnet-4-5", agents, .18, 130, 260_000, 15, 0),
+        ("Cortex Analyst", "AI_SERVICE", "CORTEX_ANALYST", "REST API", "SALES_APP_SVC", "SERVICE", "Sales", "Sales copilot agent", "MAPPING_TABLE",
+         None, None, None, agents, .16, 150, 0, 60, 0),
+        ("Cortex Search", "AI_SERVICE", "CORTEX_SEARCH", "Search service", "(no user)", None, "Not user-attributed", "Cortex Search Service: PRODUCT_SEARCH",
+         "OBJECT", "CORTEX_SEARCH_SERVICE", "PRODUCT_SEARCH", "snowflake-arctic-embed-m-v1.5", search, .78, 400, 0, 0, 0),
+        ("Cortex Search", "AI_SERVICE", "CORTEX_SEARCH", "Search service", "(no user)", None, "Not user-attributed", "Cortex Search Service: KB_SEARCH",
+         "OBJECT", "CORTEX_SEARCH_SERVICE", "KB_SEARCH", "snowflake-arctic-embed-m-v1.5", search, .22, 120, 0, 0, 0),
+        ("AI Guardrails", "AI_SERVICE", "CORTEX_AI_GUARDRAILS", "CORTEX_AGENT", "MAYA.R", "PERSON", "Support", "AI Guardrails - Support", "FALLBACK_PRODUCT_DEPARTMENT",
+         None, None, None, agents, .03, 120, 900_000, 40, 0),
+        ("Cortex REST API", "USAGE_ONLY", "AI_INFERENCE", "REST API", "CHATBOT_SVC", "SERVICE", "Support", "Website chatbot", "MAPPING_TABLE",
+         None, None, "claude-sonnet-4-5", agents, .20, 90, 300_000, 25, 0),
+        ("ML Model Serving", "ML_COMPUTE", "MODEL_SERVING_SPCS", "SPCS", "PRIYA.NAIR", "PERSON", "Data Science", "Churn scoring", "MAPPING_TABLE",
+         "MODEL", "CHURN_MODEL", "CHURN_MODEL/V3", fn, .18, 300, 0, 0, 0),
+        ("Notebooks (Container Runtime)", "ML_COMPUTE", "NOTEBOOKS_CONTAINER_RUNTIME", "Snowsight Notebook", "PRIYA.NAIR", "PERSON", "Data Science",
+         "Notebook: FORECAST_EXPERIMENTS", "OBJECT", "NOTEBOOK", "FORECAST_EXPERIMENTS", None, fn, .12, 300, 0, 0, 0),
+    ]
+    coders = [("MAYA.R", "Analytics", .27), ("PRIYA.NAIR", "Data Science", .25), ("RAHUL.P", "Engineering", .2),
+              ("JAMES.CHEN", "Data Engineering", .16), ("INTERN.ADA", "Engineering", .12)]
+    for u, dept, sh in coders:
+        for surf, ssh in (("snowsight", .55), ("cli", .3), ("desktop", .15)):
+            spec.append(("Cortex Code", "AI_SERVICE", f"SNOWFLAKE_COCO_{surf.upper()}", surf, u, "PERSON", dept, "Developer productivity",
+                         "MAPPING_TABLE", None, None, "claude-sonnet-4-5,claude-haiku-4-5", code, sh * ssh, 200 if u != "INTERN.ADA" else 60,
+                         330_000, 9, 0))
+
+    rows = []
+    for (prod, cls, svc, surf, user, utype, dept, uc, ucs, otype, obj, model, series, share, start, tpc, rpc, ppc) in spec:
+        r = ramp(start)
+        mult = np.clip(rng.normal(1, .16, n), .45, 1.9) * r * share
+        v = series * mult
+        if obj == "SUPPORT_COPILOT":
+            v[n - 4] *= 6.5  # a loop in the support agent
+        for i in np.nonzero(v > 0)[0]:
+            cr = round(float(v[i]), 5)
+            ai_cr = cr if cls == "AI_SERVICE" else 0.0
+            ml_cr = cr if cls == "ML_COMPUTE" else 0.0
+            tokens = int(cr * tpc)
+            reqs = max(1, int(cr * rpc)) if rpc else 0
+            pages = int(cr * ppc) if ppc else 0
+            queries = max(1, int(cr * 4)) if svc == "AI_FUNCTIONS" else 0
+            if cls == "USAGE_ONLY":
+                ai_cr = 0.0
+            rows.append((days[i], prod, cls, svc, surf, user, utype, dept, uc, ucs, BU_OF.get(uc, dept), otype, obj, model,
+                         user != "(no user)", ai_cr, ai_cr * 3.0, ml_cr, tokens, reqs, pages, queries))
+            # warehouse cost of running the AI SQL, and of agents' SQL tools
+            if svc == "AI_FUNCTIONS" and cls == "AI_SERVICE":
+                w = round(cr * float(rng.uniform(.18, .42)), 5)
+                rows.append((days[i], prod, "AI_COMPUTE", "WAREHOUSE_METERING", "SQL", user, utype, dept, uc, ucs, BU_OF.get(uc, dept),
+                             None, None, None, True, w, w * 3.0, 0.0, 0, 0, 0, queries))
+            if otype == "AGENT":
+                w = round(cr * float(rng.uniform(.15, .3)), 5)
+                rows.append((days[i], prod, "AI_COMPUTE", "WAREHOUSE_METERING", surf, user, utype, dept, uc, ucs, BU_OF.get(uc, dept),
+                             otype, obj, None, True, w, w * 3.0, 0.0, 0, 0, 0, 0))
+    daily = pd.DataFrame(rows, columns=AI_APP_COLS)
+    out = {"VW_AI_APP_DAILY": daily}
+
+    # Model grain: split agent and Cortex Code tokens over their models
+    mrows = []
+    for r in daily[daily.COST_CLASS.isin(["AI_SERVICE", "USAGE_ONLY"])].itertuples(index=False):
+        models = [m for m in str(r.MODEL_NAME or "(unspecified)").split(",")] if r.MODEL_NAME else ["(unspecified)"]
+        weights = [.82, .18] if len(models) == 2 else [1.0]
+        for m, wgt in zip(models, weights):
+            tok = r.TOKENS * wgt
+            cache = .38 if r.AI_PRODUCT in ("Cortex Code", "Cortex Agents", "Snowflake Intelligence / CoWork") else 0.0
+            inp = tok * .78 * (1 - cache)
+            mrows.append((r.USAGE_DATE, r.AI_PRODUCT, m, r.AI_CREDITS * wgt, inp, tok * .78 * cache, 0.0, tok * .22, tok,
+                          r.PAGES * wgt, max(r.QUERIES, r.REQUESTS, 1) * wgt))
+    md_ = pd.DataFrame(mrows, columns=["USAGE_DATE", "AI_PRODUCT", "MODEL_NAME", "CREDITS", "INPUT_TOKENS", "CACHE_READ_TOKENS",
+                                       "CACHE_WRITE_TOKENS", "OUTPUT_TOKENS", "TOTAL_TOKENS", "PAGES", "CALLS"])
+    out["VW_AI_APP_MODEL_DAILY"] = md_.groupby(["USAGE_DATE", "AI_PRODUCT", "MODEL_NAME"], as_index=False).sum()
+
+    # Most expensive AI queries
+    texts = {"Product review sentiment": "SELECT review_id, AI_SENTIMENT(review_text) FROM ecommerce.reviews WHERE load_date = CURRENT_DATE",
+             "Catalog enrichment": "SELECT sku, AI_COMPLETE('claude-sonnet-4-5', 'Write a product description for ' || title) FROM catalog.products_new",
+             "Support ticket triage": "SELECT ticket_id, AI_CLASSIFY(body, ['billing','shipping','returns','other']) FROM support.tickets",
+             "AI enrichment in dbt models": "create or replace transient table analytics.dim_product_embeddings as select sku, AI_EMBED(...)",
+             "AI Functions - Analytics": "SELECT AI_AGG(comment, 'Summarise the top complaints') FROM survey.responses",
+             "Invoice extraction": "SELECT AI_EXTRACT(file => TO_FILE('@finance.invoices', relative_path), responseFormat => {...})"}
+    wh_of = {"CORTEX_APP": ("ML_WH", "MEDIUM"), "PRIYA.NAIR": ("ANALYTICS_WH", "LARGE"), "DBT_SVC": ("ETL_WH", "MEDIUM"),
+             "MAYA.R": ("ANALYTICS_WH", "LARGE"), "AP_AUTOMATION_SVC": ("ETL_WH", "MEDIUM")}
+    fx = daily[daily.SERVICE_TYPE.eq("AI_FUNCTIONS") & daily.COST_CLASS.eq("AI_SERVICE")]
+    wx = daily[daily.SERVICE_TYPE.eq("WAREHOUSE_METERING") & daily.OBJECT_TYPE.isna()]
+    wmap = wx.groupby(["USAGE_DATE", "USE_CASE"])["AI_CREDITS"].sum()
+    q = []
+    for r in fx.itertuples(index=False):
+        k = int(rng.integers(1, 4))
+        for j in range(k):
+            share = [.55, .3, .15][j] if k == 3 else [.7, .3][j] if k == 2 else 1.0
+            ai_c = r.AI_CREDITS * share * .6
+            wh_c = float(wmap.get((r.USAGE_DATE, r.USE_CASE), 0)) * share * .6
+            wh, size = wh_of.get(r.USER_NAME, ("ANALYTICS_WH", "LARGE"))
+            fn_name = {"Product review sentiment": "AI_SENTIMENT", "Catalog enrichment": "AI_COMPLETE", "Support ticket triage": "AI_CLASSIFY",
+                       "AI enrichment in dbt models": "AI_EMBED", "AI Functions - Analytics": "AI_AGG", "Invoice extraction": "AI_EXTRACT"}[r.USE_CASE]
+            q.append((r.USAGE_DATE, f"01bf{int(rng.integers(1e9, 9e9)):x}-0000-7c{j}", r.USAGE_DATE + pd.Timedelta(hours=int(rng.integers(1, 22))),
+                      r.USER_NAME, r.DEPARTMENT, r.USE_CASE, fn_name, r.MODEL_NAME or "", round(ai_c, 5), round(wh_c, 5), round(ai_c + wh_c, 5),
+                      int(r.TOKENS * share * .6), int(r.PAGES * share * .6), wh, size, round(float(rng.uniform(20, 1400)), 1),
+                      int(rng.integers(200, 90000)), "SUCCESS", texts[r.USE_CASE]))
+    tq = pd.DataFrame(q, columns=["USAGE_DATE", "QUERY_ID", "FIRST_SEEN", "USER_NAME", "DEPARTMENT", "USE_CASE", "FUNCTIONS", "MODELS",
+                                  "AI_CREDITS", "WAREHOUSE_CREDITS", "TOTAL_CREDITS", "TOKENS", "PAGES", "WAREHOUSE_NAME", "WAREHOUSE_SIZE",
+                                  "ELAPSED_SECONDS", "ROWS_PRODUCED", "EXECUTION_STATUS", "QUERY_TEXT_PREVIEW"])
+    out["VW_AI_APP_TOP_QUERIES"] = tq
+
+    # Anomalies: same rule as the SQL view (28-day zero-filled baseline, 3 sigma and 2x, at least 1 credit)
+    spend = daily[daily.COST_CLASS.isin(["AI_SERVICE", "AI_COMPUTE"])]
+    piv = spend.pivot_table(index="USAGE_DATE", columns="AI_PRODUCT", values="AI_CREDITS", aggfunc="sum").reindex(days).fillna(0)
+    an = []
+    for prod in piv.columns:
+        s_ = piv[prod]
+        first = s_.gt(0).idxmax()
+        s_ = s_[s_.index >= first]
+        base = s_.shift(1).rolling(28, min_periods=1)
+        mu, sd, cnt = base.mean(), base.std(), s_.shift(1).rolling(28, min_periods=1).count()
+        z = (s_ - mu) / sd.replace(0, np.nan)
+        spike = (cnt >= 7) & (s_ >= 1) & (s_ > mu + 3 * sd.fillna(0)) & (s_ > 2 * mu)
+        new = (mu.fillna(0).eq(0)) & (s_ >= 1)
+        drop = (cnt >= 7) & (mu >= 1) & s_.eq(0)
+        an.append(pd.DataFrame({"USAGE_DATE": s_.index, "AI_PRODUCT": prod, "CREDITS": s_.round(4).values, "USD": (s_ * 3).round(2).values,
+                                "BASELINE_AVG": mu.round(4).values, "BASELINE_STDDEV": sd.round(4).values,
+                                "EXCESS_CREDITS": (s_ - mu).round(4).values, "Z_SCORE": z.round(2).values,
+                                "IS_SPIKE": spike.values, "IS_NEW_SPEND": new.values, "IS_DROP_TO_ZERO": drop.values}))
+    out["VW_AI_DAILY_ANOMALIES"] = pd.concat(an, ignore_index=True)
+
+    # New and rising users
+    e = pd.Timestamp(end) + pd.Timedelta(days=1)  # CURRENT_DATE
+    attributed = spend[spend.IS_USER_ATTRIBUTED]
+    last7 = attributed[attributed.USAGE_DATE >= e - pd.Timedelta(days=7)]
+    prior = attributed[(attributed.USAGE_DATE >= e - pd.Timedelta(days=35)) & (attributed.USAGE_DATE < e - pd.Timedelta(days=7))]
+    g = attributed.groupby("USER_NAME")
+    nr = pd.DataFrame({
+        "DEPARTMENT": g.DEPARTMENT.first(),
+        "FIRST_DATE": g.USAGE_DATE.min(),
+        "CREDITS_LAST_7D": last7.groupby("USER_NAME").AI_CREDITS.sum(),
+        "PRIOR_WEEKLY_AVG": prior.groupby("USER_NAME").AI_CREDITS.sum() / 4,
+        "PRODUCTS_LAST_7D": last7.groupby("USER_NAME").AI_PRODUCT.agg(lambda s: ", ".join(sorted(s.unique()))),
+    }).reset_index().fillna({"CREDITS_LAST_7D": 0, "PRIOR_WEEKLY_AVG": 0})
+    nr["IS_NEW_USER"] = nr.FIRST_DATE >= e - pd.Timedelta(days=14)
+    nr["GROWTH_X"] = (nr.CREDITS_LAST_7D / nr.PRIOR_WEEKLY_AVG.replace(0, np.nan)).round(2)
+    out["VW_AI_NEW_AND_RISING_USERS"] = nr[nr.CREDITS_LAST_7D > 0]
+
+    # Month-to-date forecast
+    last_full = e - pd.Timedelta(days=1)
+    m0 = e.replace(day=1)
+    m_prev = (m0 - pd.Timedelta(days=1)).replace(day=1)
+    m_end = m0 + pd.offsets.MonthEnd(0)
+    dd = spend.groupby(["USAGE_DATE", "AI_PRODUCT"], as_index=False)["AI_CREDITS"].sum()
+    fc = []
+    for prod, x in list(dd.groupby("AI_PRODUCT")) + [("ALL AI", dd)]:
+        mtd = x.loc[(x.USAGE_DATE >= m0) & (x.USAGE_DATE <= last_full), "AI_CREDITS"].sum()
+        avg7 = x.loc[(x.USAGE_DATE > last_full - pd.Timedelta(days=7)) & (x.USAGE_DATE <= last_full), "AI_CREDITS"].sum() / 7
+        rem = (m_end - last_full).days
+        lm = x.loc[(x.USAGE_DATE >= m_prev) & (x.USAGE_DATE < m0), "AI_CREDITS"].sum()
+        lsp = x.loc[(x.USAGE_DATE >= m_prev) & (x.USAGE_DATE <= last_full - pd.DateOffset(months=1)), "AI_CREDITS"].sum()
+        fc.append((prod, mtd, mtd * 3, avg7, avg7 * 3, rem, lm, lsp, mtd + avg7 * rem, (mtd + avg7 * rem) * 3,
+                   round((mtd / lsp - 1) * 100, 1) if lsp else None))
+    out["VW_AI_MTD_FORECAST"] = pd.DataFrame(fc, columns=["AI_PRODUCT", "MTD_CREDITS", "MTD_USD", "AVG_DAILY_CREDITS_7D", "AVG_DAILY_USD_7D",
+                                                          "DAYS_REMAINING", "LAST_MONTH_CREDITS", "LAST_MONTH_SAME_PERIOD_CREDITS",
+                                                          "PROJECTED_MONTH_CREDITS", "PROJECTED_MONTH_USD", "MTD_VS_LAST_MONTH_PCT"])
+
+    # Reconciliation with the bill: REST API usage is metered but has no credits in its view
+    svc_day = daily[daily.COST_CLASS.eq("AI_SERVICE")].groupby("USAGE_DATE")["AI_CREDITS"].sum().reindex(days).fillna(0)
+    comp_day = daily[daily.COST_CLASS.eq("AI_COMPUTE")].groupby("USAGE_DATE")["AI_CREDITS"].sum().reindex(days).fillna(0)
+    rest_tok = daily[daily.COST_CLASS.eq("USAGE_ONLY")].groupby("USAGE_DATE")["TOKENS"].sum().reindex(days).fillna(0)
+    metered = svc_day + rest_tok / 300_000 * 1.0 + svc_day * np.clip(rng.normal(.01, .006, n), 0, .03)
+    ua_start = pd.Timestamp("2026-03-01")
+    user_ai = np.where(days >= ua_start, svc_day * .985, np.nan)
+    rec = pd.DataFrame({"USAGE_DATE": days, "METERED_CREDITS_USED": metered.round(4).values, "METERED_CREDITS_BILLED": metered.round(4).values,
+                        "ATTRIBUTED_AI_SERVICE_CREDITS": svc_day.round(4).values, "ATTRIBUTED_AI_COMPUTE_CREDITS": comp_day.round(4).values,
+                        "USER_AI_USAGE_CREDITS": np.round(user_ai, 4), "USER_AI_UNATTRIBUTED": np.round(user_ai * .02, 4),
+                        "UNPRICED_TOKENS": rest_tok.values})
+    rec["GAP_CREDITS"] = (rec.METERED_CREDITS_USED - rec.ATTRIBUTED_AI_SERVICE_CREDITS).round(4)
+    rec["COVERAGE_PCT"] = (rec.ATTRIBUTED_AI_SERVICE_CREDITS / rec.METERED_CREDITS_USED.replace(0, np.nan) * 100).round(1)
+    rec["METERED_SERVICE_TYPES"] = '["AI_SERVICES"]'
+    rec["MAY_BE_INCOMPLETE"] = rec.USAGE_DATE >= e - pd.Timedelta(days=2)
+    out["VW_AI_RECONCILIATION_DAILY"] = rec
+
+    # Source status
+    live = {"VW_AI_SRC_AI_FUNCTIONS": ("CORTEX_AI_FUNCTIONS_USAGE_HISTORY", "AI Functions"),
+            "VW_AI_SRC_CORTEX_AGENTS": ("CORTEX_AGENT_USAGE_HISTORY", "Cortex Agents"),
+            "VW_AI_SRC_COWORK": ("SNOWFLAKE_COWORK_USAGE_HISTORY", "Snowflake Intelligence / CoWork"),
+            "VW_AI_SRC_CORTEX_CODE": ("SNOWFLAKE_COCO_USAGE_HISTORY", "Cortex Code"),
+            "VW_AI_SRC_CORTEX_ANALYST": ("CORTEX_ANALYST_USAGE_HISTORY", "Cortex Analyst"),
+            "VW_AI_SRC_CORTEX_SEARCH": ("CORTEX_SEARCH_DAILY_USAGE_HISTORY", "Cortex Search"),
+            "VW_AI_SRC_GUARDRAILS": ("CORTEX_AI_GUARDRAILS_USAGE_HISTORY", "AI Guardrails"),
+            "VW_AI_SRC_REST_API": ("CORTEX_REST_API_USAGE_HISTORY", "Cortex REST API"),
+            "VW_AI_SRC_MODEL_SERVING": ("MODEL_SERVING_USAGE_HISTORY", "ML Model Serving"),
+            "VW_AI_SRC_NOTEBOOKS": ("NOTEBOOKS_CONTAINER_RUNTIME_HISTORY", "Notebooks (Container Runtime)"),
+            "VW_AI_SRC_DOC_PROCESSING_LEGACY": ("CORTEX_DOCUMENT_PROCESSING_USAGE_HISTORY", "Document Processing"),
+            "VW_AI_SRC_AISQL_LEGACY": ("CORTEX_AISQL_USAGE_HISTORY", None),
+            "VW_AI_SRC_AGENT_TOOL_SQL": ("CORTEX_AGENT_USAGE_HISTORY.METADATA.sql_query_credits", None),
+            "VW_AI_SRC_COWORK_TOOL_SQL": ("SNOWFLAKE_COWORK_USAGE_HISTORY.METADATA.sql_query_credits", None),
+            "VW_AI_SRC_AI_QUERY_WAREHOUSE": ("QUERY_ATTRIBUTION_HISTORY (AI queries)", None),
+            "VW_AI_SRC_CORTEX_SEARCH_SERVING_DETAIL": ("CORTEX_SEARCH_SERVING_USAGE_HISTORY", None),
+            "VW_AI_SRC_CORTEX_SEARCH_BATCH_DETAIL": ("CORTEX_SEARCH_BATCH_QUERY_USAGE_HISTORY", None),
+            "VW_AI_SRC_DOCUMENT_AI_LEGACY": ("DOCUMENT_AI_USAGE_HISTORY", None),
+            "VW_AI_SRC_USER_AI_USAGE": ("USER_AI_USAGE_HISTORY", None)}
+    missing = {"VW_AI_SRC_AI_GATEWAY": "[AI_GATEWAY_USAGE_HISTORY] SQL compilation error: Object 'SNOWFLAKE.ACCOUNT_USAGE.AI_GATEWAY_USAGE_HISTORY' does not exist or not authorized.",
+               "VW_AI_SRC_PROVISIONED_THROUGHPUT": "[CORTEX_PROVISIONED_THROUGHPUT_USAGE_HISTORY] SQL compilation error: Object does not exist or not authorized.",
+               "VW_AI_SRC_FINE_TUNING": "[CORTEX_FINE_TUNING_USAGE_HISTORY] SQL compilation error: Object does not exist or not authorized."}
+    deployed = pd.Timestamp(end) - pd.Timedelta(days=2) + pd.Timedelta(hours=9, minutes=12)
+    st_rows = []
+    for tgt, (src, prod) in live.items():
+        x = daily[daily.AI_PRODUCT.eq(prod)] if prod else daily.iloc[:0]
+        rows_ = int(len(x) * 37) if prod else int(rng.integers(800, 40000))
+        first = x.USAGE_DATE.min() if prod and not x.empty else days[0]
+        last = pd.Timestamp(end) + pd.Timedelta(hours=float(rng.uniform(18, 22)))
+        cr = float(x.AI_CREDITS.sum() + x.ML_COMPUTE_CREDITS.sum()) if prod else float(rng.uniform(5, 400))
+        st_rows.append((tgt, "LIVE", src, None, deployed, rows_, first, last, round(cr, 3), round(cr, 3),
+                        round((pd.Timestamp(e) + pd.Timedelta(hours=5) - last).total_seconds() / 3600, 1)))
+    for tgt, msg in missing.items():
+        st_rows.append((tgt, "PLACEHOLDER", None, msg, deployed, None, pd.NaT, pd.NaT, None, None, None))
+    out["VW_AI_SOURCE_STATUS"] = pd.DataFrame(st_rows, columns=["TARGET_VIEW", "STATUS", "SOURCE_USED", "MESSAGE", "DEPLOYED_AT", "ROW_COUNT",
+                                                                "FIRST_ROW", "LAST_ROW", "CREDITS", "COUNTED_CREDITS", "HOURS_SINCE_LAST_ROW"])
+
+    # Cortex Code users
+    cc = daily[daily.AI_PRODUCT.eq("Cortex Code")]
+    g = cc.groupby("USER_NAME")
+    r30 = cc.USAGE_DATE >= e - pd.Timedelta(days=30)
+    out["VW_AI_CORTEX_CODE_USERS"] = pd.DataFrame({
+        "DEPARTMENT": g.DEPARTMENT.first(), "FIRST_USE": g.USAGE_DATE.min(), "LAST_USE": g.USAGE_DATE.max(),
+        "ACTIVE_DAYS": g.USAGE_DATE.nunique(), "ACTIVE_DAYS_30D": cc[r30].groupby("USER_NAME").USAGE_DATE.nunique(),
+        "SURFACES": g.SURFACE.apply(lambda s: ", ".join(sorted(s.unique()))), "REQUESTS": g.REQUESTS.sum(),
+        "CREDITS_TOTAL": g.AI_CREDITS.sum(), "CREDITS_30D": cc[r30].groupby("USER_NAME").AI_CREDITS.sum(),
+    }).reset_index().fillna({"ACTIVE_DAYS_30D": 0, "CREDITS_30D": 0}).assign(USD_30D=lambda d: d.CREDITS_30D * 3)
+    return out
+
+
+BU_OF = {"Product review sentiment": "Ecommerce", "Catalog enrichment": "Ecommerce", "Sales copilot agent": "Sales",
+         "Revenue Q&A": "Finance", "Invoice extraction": "Finance", "Developer productivity": "Engineering",
+         "Website chatbot": "Support", "Churn scoring": "Marketing", "Support ticket triage": "Support"}
 
 
 # =============================================================================
@@ -1034,7 +1314,7 @@ def chart_stacked(df, x, y, color, grain="Day", colors=None, order=None, height=
         x=x_enc,
         y=alt.Y(f"sum({y}):Q", axis=_axis(y_title, "~s"), stack=None if kind == "line" else "zero"),
         color=alt.Color(f"{color}:N", scale=alt.Scale(domain=domain, range=rng_), sort=domain,
-                        legend=LEGEND(columns=min(len(domain), 6))),
+                        legend=LEGEND(columns=len(domain) if len(domain) <= 5 else 4)),
         opacity=alt.condition(sel, alt.value(1), alt.value(.18)),
         tooltip=[alt.Tooltip(f"{tu}({x}):O" if kind == "bar" else f"{x}:T", title=grain,
                              format="%d %b %Y" if grain != "Month" else "%b %Y", formatType="time"),
@@ -1854,9 +2134,9 @@ def page_queries():
 
 
 # -----------------------------------------------------------------------------
-# AI / Cortex
+# AI / Cortex (basic: metering views from the original DDL; used when the AI spend views are not deployed)
 # -----------------------------------------------------------------------------
-def page_ai():
+def page_ai_legacy():
     f = Filters()
     ai = load("VW_CORTEX_AI_USAGE", f.fetch_start, f.end)
     if not ai.empty:
@@ -2050,6 +2330,712 @@ def page_platform():
             g = tr.groupby(["ROUTE", "TRANSFER_TYPE"], as_index=False)["GB_TRANSFERRED"].sum()
             show(chart_hbar(g, "ROUTE", "GB_TRANSFERRED", color="TRANSFER_TYPE", fmt=",.1f", title="GB transferred"))
             st.caption("Egress is billed per GB in currency, not credits. Rates depend on the clouds and regions involved.")
+
+
+# =============================================================================
+# AI / Cortex — built on the AI spend view layer (ai_spend_views.sql).
+# Reads small daily cubes (VW_AI_APP_*) so any period is one cached query.
+# Falls back to the basic page when the layer is not deployed.
+# =============================================================================
+from pathlib import Path
+
+SPEND_CLASSES = ("AI_SERVICE", "AI_COMPUTE")
+AGENT_PRODUCTS = ("Cortex Agents", "Snowflake Intelligence / CoWork")
+AI_PRODUCT_COLORS = {
+    "AI Functions": "#2f6fdf", "Document Processing": "#8fb5f5", "Cortex Agents": "#9b5de5",
+    "Snowflake Intelligence / CoWork": "#d1478a", "Cortex Code": "#14a38b", "Cortex Analyst": "#f0a020",
+    "Cortex Search": "#4c6a85", "AI Guardrails": "#b7791f", "AI Gateway": "#e4572e", "Fine-tuning": "#6aa84f",
+    "Provisioned Throughput": "#a3adb8", "Other": "#c9d2da",
+}
+CLASS_LABELS = {"AI_SERVICE": "AI service credits", "AI_COMPUTE": "Warehouse compute for AI"}
+SOURCE_LABELS = {"MAPPING_TABLE": "Mapping table", "QUERY_TAG_JSON": "Query tag (JSON)", "QUERY_TAG": "Query tag",
+                 "OBJECT": "Agent / service name", "FALLBACK_PRODUCT_DEPARTMENT": "Not mapped"}
+
+
+def _cr_cfg(f, label=None, digits=2):
+    return st.column_config.NumberColumn(label, format=(f"$%.{digits}f" if f.usd else f"%.{digits}f cr"))
+
+
+def _pct_cfg(label=None):
+    return st.column_config.TextColumn(label, width="small")
+
+
+def _share_cfg(label="Share"):
+    return st.column_config.ProgressColumn(label, format="%.0f%%", min_value=0, max_value=100)
+
+
+def _top_other(df, dim, val, k=7):
+    d = df.assign(**{dim: df[dim].fillna("(none)")})
+    keep = set(d.groupby(dim)[val].sum().sort_values(ascending=False).index[:k])
+    return d.assign(**{dim: d[dim].where(d[dim].isin(keep), "Other")})
+
+
+def _change(cur_s, prev_s):
+    """Percent change as text: '+12%', 'New' when there was nothing before."""
+    cur_s, prev_s = np.asarray(cur_s, dtype=float), np.asarray(prev_s, dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        pct = (cur_s - prev_s) / prev_s * 100
+    return [("New" if c > 0 else "") if p <= 0 else f"{v:+.0f}%" for c, p, v in zip(cur_s, prev_s, pct)]
+
+
+def _attributed(df):
+    if "IS_USER_ATTRIBUTED" not in df.columns:
+        return df
+    return df[df["IS_USER_ATTRIBUTED"].fillna(False).astype(bool)]
+
+
+# -----------------------------------------------------------------------------
+# The view layer itself: bundled script, what is deployed, and each definition
+# -----------------------------------------------------------------------------
+AI_SCRIPT_NAME = "ai_spend_views.sql"
+
+
+@st.cache_data(show_spinner=False)
+def ai_script():
+    here = Path(__file__).resolve().parent
+    for p in (here / "ai_spend" / AI_SCRIPT_NAME, here / AI_SCRIPT_NAME):
+        try:
+            if p.exists():
+                return p.read_text(encoding="utf-8")
+        except Exception:
+            pass
+    return ""
+
+
+def ai_layer(name):
+    if name.startswith("VW_AI_SRC_") or name == "VW_AI__EMPTY_SOURCE":
+        return "1 · Source"
+    if name in ("VW_AI_USAGE_ALL", "VW_AI_USER_DIM", "VW_AI_CREDIT_PRICE", "VW_AI__USAGE_ENRICHED",
+                "VW_AI__USE_CASE_MATCH", "VW_AI_USAGE_FACT"):
+        return "2 · Fact"
+    if name == "VW_AI_MODEL_TOKENS":
+        return "3 · Model grain"
+    if name.startswith("VW_AI_APP_"):
+        return "4b · Dashboard"
+    if name in ("VW_AI_METERED_DAILY", "VW_AI_RECONCILIATION_DAILY", "VW_AI_RECON_BY_SERVICE_MONTHLY", "VW_AI_SOURCE_STATUS"):
+        return "5 · Bill check"
+    return "4 · Analysis"
+
+
+@st.cache_data(show_spinner=False)
+def ai_script_catalog(text):
+    """view name -> (purpose, CREATE statement) from the bundled deploy script."""
+    out = {}
+    for m in re.finditer(r"(?ms)^-- (VW_AI_SRC_\w+): ([^\n]*)\n(.*?^\$\$;)", text):
+        out[m.group(1)] = (m.group(2).strip(), m.group(0).strip())
+    rest = re.sub(r"(?ms)^EXECUTE IMMEDIATE \$\$.*?^\$\$;", "", text)
+    for m in re.finditer(r"(?ms)^CREATE OR REPLACE VIEW (\w+)\s*(?:\n\s*COMMENT = '([^']*)')?.*?;[ \t]*$", rest):
+        out.setdefault(m.group(1), ((m.group(2) or "").strip(), m.group(0).strip()))
+    return out
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def ai_view_inventory(source):
+    """Views named VW_AI_* that exist in SCHEMA. None on sample data or when the lookup fails."""
+    if source == "demo":
+        return None
+    db, sch = SCHEMA.split(".")
+    try:
+        df = _connect().query(
+            f"SELECT TABLE_NAME, CREATED, LAST_ALTERED, COMMENT FROM {db}.INFORMATION_SCHEMA.VIEWS "
+            f"WHERE TABLE_SCHEMA = '{sch}' AND STARTSWITH(TABLE_NAME, 'VW_AI_') ORDER BY TABLE_NAME", ttl=0)
+        df.columns = [str(c).upper() for c in df.columns]
+        return df
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def ai_view_ddl(name, source):
+    if source == "demo" or not re.fullmatch(r"VW_AI_[A-Z0-9_]+", name or ""):
+        return None
+    try:
+        return str(_connect().query(f"SELECT GET_DDL('VIEW', '{SCHEMA}.{name}') AS DDL", ttl=0).iloc[0, 0])
+    except Exception:
+        return None
+
+
+def _ai_views_tab(f):
+    text = ai_script()
+    script = ai_script_catalog(text) if text else {}
+    inv = ai_view_inventory(backend())
+    status = load("VW_AI_SOURCE_STATUS")
+    deployed = set(inv["TABLE_NAME"]) if inv is not None and not inv.empty else set()
+    names = sorted(set(script) | deployed, key=lambda n: (ai_layer(n), n))
+    if not names:
+        empty("No AI views found", f"{AI_SCRIPT_NAME} is not next to the app and no VW_AI_* views exist in {SCHEMA}. "
+                                   f"Upload the script with the app files, or deploy it from a worksheet.")
+        return
+    st_map = {} if status.empty else dict(zip(status["TARGET_VIEW"], status["STATUS"]))
+    rows = []
+    for n in names:
+        purpose = script.get(n, ("", ""))[0]
+        if not purpose and inv is not None and n in deployed:
+            purpose = str(inv.loc[inv["TABLE_NAME"].eq(n), "COMMENT"].iloc[0] or "")
+        purpose = re.sub(r"^AI spend source layer\. ", "", purpose)
+        state = "Sample data" if is_demo() else ("Deployed" if n in deployed else "Not deployed" if inv is not None else "Unknown")
+        src = st_map.get(n, "")
+        rows.append({"View": n, "Layer": ai_layer(n), "Purpose": purpose, "In Snowflake": state,
+                     "Source": {"LIVE": "Live", "PLACEHOLDER": "Placeholder"}.get(src, src),
+                     "In script": n in script})
+    cat = pd.DataFrame(rows)
+    n_live = int((status["STATUS"] == "LIVE").sum()) if not status.empty else 0
+    n_ph = int((status["STATUS"] == "PLACEHOLDER").sum()) if not status.empty else 0
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        kpi("Views in the layer", f"{len(cat)}", help=f"From {AI_SCRIPT_NAME} plus any VW_AI_* view found in {SCHEMA}.")
+    with c2:
+        kpi("Deployed", "Sample" if is_demo() else (f"{len(deployed)}" if inv is not None else "—"),
+            help="Read from INFORMATION_SCHEMA.VIEWS in the app's schema.")
+    with c3:
+        kpi("Sources live", f"{n_live}", help="ACCOUNT_USAGE AI views found at the last deploy (VW_AI_SOURCE_STATUS).")
+    with c4:
+        kpi("Placeholders", f"{n_ph}", help="Sources not available in this account. They return no rows until Snowflake enables them.")
+    a, b = st.columns([1.25, 1], gap="medium")
+    with a:
+        section("Every view", "Select a row to see its definition.")
+        layer_pick = st.pills("Layer", sorted(cat["Layer"].unique()), selection_mode="multi", key="ai_v_layer",
+                              label_visibility="collapsed")
+        shown = cat[cat["Layer"].isin(layer_pick)] if layer_pick else cat
+        ev = table(shown[["View", "Layer", "Purpose", "In Snowflake", "Source"]],
+                   {"View": st.column_config.TextColumn(width="medium"), "Purpose": st.column_config.TextColumn(width="large")},
+                   height=460, key="ai_v_table", select=True)
+        picked = None
+        try:
+            rows_sel = ev.selection.rows if ev is not None else []
+            if rows_sel:
+                picked = shown.iloc[rows_sel[0]]["View"]
+        except Exception:
+            picked = None
+    with b:
+        picked = picked or st.session_state.get("ai_v_last") or ("VW_AI_USAGE_FACT" if "VW_AI_USAGE_FACT" in names else names[0])
+        st.session_state["ai_v_last"] = picked
+        live = ai_view_ddl(picked, backend())
+        section(picked, ("Definition deployed in Snowflake (GET_DDL)" if live else f"Definition from {AI_SCRIPT_NAME}") +
+                f" · {ai_layer(picked)}")
+        ddl = live or script.get(picked, ("", ""))[1]
+        if ddl:
+            try:
+                st.code(ddl, language="sql", height=420)
+            except TypeError:
+                st.code(ddl, language="sql")
+        else:
+            empty("No definition available", "This view is not in the bundled script and GET_DDL returned nothing.")
+        if not status.empty and picked in set(status["TARGET_VIEW"]):
+            s = status[status["TARGET_VIEW"].eq(picked)].iloc[0]
+            if s["STATUS"] == "PLACEHOLDER":
+                st.caption(f"Placeholder since the last deploy: {str(s.get('MESSAGE') or '')[:300]}")
+            else:
+                st.caption(f"Live from {s.get('SOURCE_USED')}.")
+    section("Deploy or update the views")
+    d1, d2 = st.columns([1, 2], gap="medium")
+    with d1:
+        if text:
+            st.download_button(f"Download {AI_SCRIPT_NAME}", text, file_name=AI_SCRIPT_NAME, mime="text/plain",
+                               icon=":material/download:", use_container_width=True)
+        st.caption(f"{len(text.splitlines()):,} lines · {len(script)} views" if text else f"{AI_SCRIPT_NAME} is not bundled with the app.")
+    with d2:
+        md(st, f"1. Open the script in a Snowsight worksheet as ACCOUNTADMIN and choose **Run All**. It is safe to re-run.\n"
+               f"2. Set your credit price in `AI_CREDIT_PRICE` and add use-case rules to `AI_USE_CASE_MAP`.\n"
+               f"3. Press **Refresh data** in the sidebar. This page switches to the full view automatically.\n\n"
+               f"The app stays read-only: it never runs DDL. Views are created in `{SCHEMA}`.")
+
+
+# -----------------------------------------------------------------------------
+# Page
+# -----------------------------------------------------------------------------
+def page_ai():
+    f = Filters()
+    daily = load("VW_AI_APP_DAILY", f.fetch_start, f.end)
+    if source_failed("VW_AI_APP_DAILY"):
+        st.info("The AI spend views are not deployed in this account yet, so this page shows the basic AI view from metering. "
+                "Deploy them from the **Views & setup** tab to get use cases, teams, agents, models, query cost and the bill check.",
+                icon=":material/info:")
+        t1, t2 = st.tabs(["AI spend (basic)", "Views & setup"])
+        with t1:
+            page_ai_legacy()
+        with t2:
+            _ai_views_tab(f)
+        return
+
+    cur = between(daily, "USAGE_DATE", f.start, f.end)
+    prev = between(daily, "USAGE_DATE", f.pstart, f.pend)
+    spend = cur[cur["COST_CLASS"].isin(SPEND_CLASSES)] if not cur.empty else cur
+    pspend = prev[prev["COST_CLASS"].isin(SPEND_CLASSES)] if not prev.empty else prev
+    total, ptotal = num(spend, "AI_CREDITS"), num(pspend, "AI_CREDITS")
+    users = _attributed(spend)["USER_NAME"].nunique() if not spend.empty else 0
+    pusers = _attributed(pspend)["USER_NAME"].nunique() if not pspend.empty else 0
+    fc = load("VW_AI_MTD_FORECAST")
+    rec = load("VW_AI_RECONCILIATION_DAILY", f.start, f.end)
+
+    c1, c2, c3, c4, c5 = st.columns(5)
+    with c1:
+        sp = spend.groupby("USAGE_DATE")["AI_CREDITS"].sum().sort_index().values if not spend.empty else []
+        kpi("AI spend", money(total, f), delta_text(total, ptotal, f), spark=scale(np.asarray(sp), f),
+            help="AI service credits plus the warehouse credits spent running AI work (AI SQL queries and agents' SQL tools). "
+                 "Double counting between Snowflake's views is removed.")
+    with c2:
+        if not fc.empty and fc["AI_PRODUCT"].eq("ALL AI").any():
+            r = fc[fc["AI_PRODUCT"].eq("ALL AI")].iloc[0]
+            chg = pct_change(r["PROJECTED_MONTH_CREDITS"], r["LAST_MONTH_CREDITS"])
+            kpi("Month-end forecast", money(r["PROJECTED_MONTH_CREDITS"], f),
+                f"{chg:+.0f}% vs last month" if chg is not None else None,
+                help="Month to date plus the last 7 full days' average for the rest of the month.")
+        else:
+            kpi("Month-end forecast", "—", help="VW_AI_MTD_FORECAST returned nothing.")
+    with c3:
+        kpi("People using AI", f"{users}", delta_text(users, pusers, f) if f.compare else None, good_when="up",
+            help="Distinct named users with AI spend. Search services and other unattributed spend are not counted here.")
+    with c4:
+        n_uc = spend["USE_CASE"].nunique() if not spend.empty else 0
+        mapped = num(spend[spend["USE_CASE_SOURCE"].ne("FALLBACK_PRODUCT_DEPARTMENT")], "AI_CREDITS") / total * 100 if total else 0
+        kpi("Use cases", f"{n_uc}", f"{mapped:.0f}% of spend identified", good_when="up",
+            help="Use cases come from AI_USE_CASE_MAP, JSON query tags, plain query tags, or the agent / service name.")
+    with c5:
+        if not rec.empty and num(rec, "METERED_CREDITS_USED") > 0:
+            cov = num(rec, "ATTRIBUTED_AI_SERVICE_CREDITS") / num(rec, "METERED_CREDITS_USED") * 100
+            kpi("Bill explained", f"{cov:.0f}%", help="AI service credits found in the usage views, divided by what METERING_DAILY_HISTORY "
+                                                     "billed for AI. The rest is usage without per-request detail, such as the REST API.")
+        else:
+            kpi("Bill explained", "—", help="No AI metering rows in this period.")
+
+    _ai_alert_strip(f)
+
+    tabs = st.tabs(["Spend", "Use cases", "Teams & people", "Models", "Agents", "Cortex Code", "Queries", "Alerts", "Bill check", "Views & setup"])
+    with tabs[0]:
+        _ai_spend_tab(f, cur, spend, pspend)
+    with tabs[1]:
+        _ai_use_case_tab(f, spend, pspend)
+    with tabs[2]:
+        _ai_people_tab(f, spend, pspend)
+    with tabs[3]:
+        _ai_models_tab(f)
+    with tabs[4]:
+        _ai_agents_tab(f, spend, pspend)
+    with tabs[5]:
+        _ai_code_tab(f, spend, pspend)
+    with tabs[6]:
+        _ai_queries_tab(f)
+    with tabs[7]:
+        _ai_alerts_tab(f)
+    with tabs[8]:
+        _ai_bill_tab(f, rec)
+    with tabs[9]:
+        _ai_views_tab(f)
+
+
+def _ai_alert_strip(f):
+    """Up to four things worth a look, from the last 7 days of the period."""
+    an = load("VW_AI_DAILY_ANOMALIES", f.end - timedelta(days=6), f.end)
+    ru = load("VW_AI_NEW_AND_RISING_USERS")
+    items = []
+    if not an.empty:
+        hit = an[an["IS_SPIKE"].fillna(False).astype(bool) | an["IS_NEW_SPEND"].fillna(False).astype(bool)].sort_values("EXCESS_CREDITS", ascending=False)
+        for r in hit.head(2).itertuples(index=False):
+            kind = "Spike" if bool(r.IS_SPIKE) else "New spend"
+            x = f"{r.CREDITS / r.BASELINE_AVG:.1f}× its 28-day average" if r.BASELINE_AVG and r.BASELINE_AVG > 0 else "with no spend before"
+            items.append((kind, f"<b>{r.AI_PRODUCT}</b> {kind.lower()} on {pd.Timestamp(r.USAGE_DATE):%d %b}: "
+                                  f"{money(r.CREDITS, f)}, {x}."))
+    if not ru.empty:
+        new = ru[ru["IS_NEW_USER"].fillna(False).astype(bool)].sort_values("CREDITS_LAST_7D", ascending=False)
+        for r in new.head(1).itertuples(index=False):
+            items.append(("New user", f"New AI user <b>{r.USER_NAME}</b> ({r.DEPARTMENT}) spent {money(r.CREDITS_LAST_7D, f)} "
+                                         f"in the last 7 days on {r.PRODUCTS_LAST_7D}."))
+        grow = ru[~ru["IS_NEW_USER"].fillna(False).astype(bool) & (ru["GROWTH_X"] >= 2) & (ru["CREDITS_LAST_7D"] >= 1)].sort_values("CREDITS_LAST_7D", ascending=False)
+        for r in grow.head(1).itertuples(index=False):
+            items.append(("Rising", f"<b>{r.USER_NAME}</b> is at {r.GROWTH_X:.1f}× their usual weekly AI spend "
+                                     f"({money(r.CREDITS_LAST_7D, f)} in 7 days)."))
+    if items:
+        colors = {"Spike": ("#9a3412", "#fdeee5"), "New spend": ("#92400e", "#fdf3e2"),
+                  "New user": ("#1d4ed8", "#e6eefc"), "Rising": ("#92400e", "#fdf3e2")}
+        html = "".join(f"<div class='ci-alert'>{badge(k, *colors[k])}{t}</div>" for k, t in items[:4])
+        md(st, html, unsafe_allow_html=True)
+
+
+def _ai_spend_tab(f, cur, spend, pspend):
+    if spend.empty:
+        empty_for("VW_AI_APP_DAILY", f, "AI spend")
+        return
+    total_ = num(spend, "AI_CREDITS")
+    a, b = st.columns([1.55, 1], gap="medium")
+    with a:
+        split = st.segmented_control("Split by", ["Product", "Cost type", "Department", "Business unit", "Surface"],
+                                     key="ai_split", default="Product", label_visibility="collapsed")
+        dim = {"Product": "AI_PRODUCT", "Cost type": "COST_CLASS", "Department": "DEPARTMENT",
+               "Business unit": "BUSINESS_UNIT", "Surface": "SURFACE"}.get(split or "Product", "AI_PRODUCT")
+        grain = grain_for(f.days)
+        d = _top_other(spend, dim, "AI_CREDITS", 8)
+        if dim == "COST_CLASS":
+            d[dim] = d[dim].map(CLASS_LABELS).fillna(d[dim])
+        d = d.assign(BUCKET=bucket(d["USAGE_DATE"], grain)).groupby(["BUCKET", dim], as_index=False)["AI_CREDITS"].sum()
+        d["VALUE"] = scale(d["AI_CREDITS"], f)
+        section(f"{grain_word(grain)} AI spend")
+        show(chart_stacked(d, "BUCKET", "VALUE", dim, grain, colors=AI_PRODUCT_COLORS if dim == "AI_PRODUCT" else None,
+                           height=300, y_title=unit_title(f)))
+    with b:
+        section("By product", f"Against {f.prev_text}" if f.compare else None)
+        g = spend.groupby("AI_PRODUCT").agg(SPEND=("AI_CREDITS", "sum"))
+        pg = pspend.groupby("AI_PRODUCT")["AI_CREDITS"].sum() if not pspend.empty else pd.Series(dtype=float)
+        g["PREV"] = pg.reindex(g.index).fillna(0)
+        g["CHANGE"] = _change(g["SPEND"], g["PREV"])
+        g["SHARE"] = g["SPEND"] / g["SPEND"].sum() * 100
+        g = g.sort_values("SPEND", ascending=False).reset_index()
+        for c in ("SPEND", "PREV"):
+            g[c] = scale(g[c], f)
+        table(g[["AI_PRODUCT", "SPEND", "CHANGE", "SHARE"]],
+              {"AI_PRODUCT": "Product", "SPEND": _cr_cfg(f, "Spend"), "CHANGE": _pct_cfg("Change"), "SHARE": _share_cfg()})
+        comp = num(spend[spend["COST_CLASS"].eq("AI_COMPUTE")], "AI_CREDITS")
+        if comp > 0:
+            st.caption(f"{money(comp, f)} ({comp / max(total_, 1e-9) * 100:.0f}%) of this is warehouse compute running AI SQL and agent tools.")
+        ml = cur[cur["COST_CLASS"].eq("ML_COMPUTE")] if not cur.empty else cur
+        rest = cur[cur["COST_CLASS"].eq("USAGE_ONLY")] if not cur.empty else cur
+        notes = []
+        if num(ml, "ML_COMPUTE_CREDITS") > 0:
+            notes.append(f"ML compute reported separately: {money(num(ml, 'ML_COMPUTE_CREDITS'), f)} "
+                         f"({', '.join(sorted(ml['AI_PRODUCT'].unique()))}).")
+        if num(rest, "TOKENS") > 0:
+            notes.append(f"Cortex REST API: {_compact(num(rest, 'TOKENS'))} tokens with no credits in the usage view "
+                         f"(they show up in Bill check as the gap).")
+        for t in notes:
+            st.caption(t)
+
+
+def _ai_use_case_tab(f, spend, pspend):
+    if spend.empty:
+        empty_for("VW_AI_APP_DAILY", f, "AI spend")
+        return
+    g = spend.groupby("USE_CASE").agg(
+        SPEND=("AI_CREDITS", "sum"), BU=("BUSINESS_UNIT", "first"), SOURCE=("USE_CASE_SOURCE", "first"),
+        PRODUCTS=("AI_PRODUCT", lambda s: ", ".join(sorted(s.dropna().unique()))),
+        REQUESTS=("REQUESTS", "sum"), QUERIES=("QUERIES", "sum"))
+    people = _attributed(spend).groupby("USE_CASE")["USER_NAME"].nunique()
+    g["PEOPLE"] = people.reindex(g.index).fillna(0)
+    pg = pspend.groupby("USE_CASE")["AI_CREDITS"].sum() if not pspend.empty else pd.Series(dtype=float)
+    g["CHANGE"] = _change(g["SPEND"], pg.reindex(g.index).fillna(0))
+    g["SHARE"] = g["SPEND"] / g["SPEND"].sum() * 100
+    g["SOURCE"] = g["SOURCE"].map(SOURCE_LABELS).fillna(g["SOURCE"])
+    g = g.sort_values("SPEND", ascending=False).reset_index()
+    g["SPEND"] = scale(g["SPEND"], f)
+    a, b = st.columns([1, 1.6], gap="medium")
+    with a:
+        section("Top use cases")
+        show(chart_hbar(g.assign(V=g["SPEND"].round(2)), "USE_CASE", "V", max_rows=12, title=unit_title(f), fmt=",.2f"))
+    with b:
+        section("All use cases", "New in this period shows no change.")
+        table(g[["USE_CASE", "BU", "SPEND", "CHANGE", "SHARE", "PRODUCTS", "PEOPLE", "REQUESTS", "SOURCE"]],
+              {"USE_CASE": st.column_config.TextColumn("Use case", width="medium"), "BU": "Business unit",
+               "SPEND": _cr_cfg(f, "Spend"), "CHANGE": _pct_cfg("Change"), "SHARE": _share_cfg(),
+               "PRODUCTS": "Products", "PEOPLE": st.column_config.NumberColumn("People", format="%d"),
+               "REQUESTS": st.column_config.NumberColumn("Requests", format="%d"), "SOURCE": "Identified by"}, height=420)
+    unmapped = num(spend[spend["USE_CASE_SOURCE"].eq("FALLBACK_PRODUCT_DEPARTMENT")], "AI_CREDITS")
+    with st.expander(f"Name more use cases ({money(unmapped, f)} not mapped yet)", icon=":material/label:"):
+        md(st, "Add rules to `AI_USE_CASE_MAP`; the lowest priority number wins. Match on query tag, agent or service name, role, "
+               "user, department, product, function, model or warehouse. Or tag queries with JSON such as "
+               "`{\"use_case\": \"Invoice extraction\", \"owner\": \"finance-data\"}` and they are picked up automatically.")
+        st.code(f"INSERT INTO {SCHEMA}.AI_USE_CASE_MAP (PRIORITY, MATCH_FIELD, PATTERN, USE_CASE, BUSINESS_UNIT, OWNER) VALUES\n"
+                "  (10, 'OBJECT_NAME', 'SUPPORT_COPILOT%', 'Support copilot agent', 'Support', 'support-eng'),\n"
+                "  (20, 'USER_NAME',   'MAYA.R',           'Analytics ad-hoc AI',   'Analytics', 'maya.r');", language="sql")
+
+
+def _ai_people_tab(f, spend, pspend):
+    if spend.empty:
+        empty_for("VW_AI_APP_DAILY", f, "AI spend")
+        return
+    a, b = st.columns([1, 1.7], gap="medium")
+    with a:
+        section("By department", "From user tags (AI_COST_CONFIG sets which tag)")
+        dep = spend.groupby("DEPARTMENT", as_index=False)["AI_CREDITS"].sum()
+        dep["V"] = scale(dep["AI_CREDITS"], f).round(2)
+        show(chart_hbar(dep, "DEPARTMENT", "V", max_rows=12, title=unit_title(f), fmt=",.2f"))
+    with b:
+        section("People", "Named users only")
+        ua = _attributed(spend)
+        if ua.empty:
+            empty("No user-attributed AI spend", "Spend in this period came from services without a user, such as Cortex Search.")
+        else:
+            g = ua.groupby("USER_NAME").agg(DEPT=("DEPARTMENT", "first"), TYPE=("USER_TYPE", "first"), SPEND=("AI_CREDITS", "sum"),
+                                            PRODUCTS=("AI_PRODUCT", lambda s: ", ".join(sorted(s.dropna().unique()))),
+                                            REQUESTS=("REQUESTS", "sum"), DAYS=("USAGE_DATE", "nunique"))
+            top_uc = ua.groupby(["USER_NAME", "USE_CASE"])["AI_CREDITS"].sum().reset_index().sort_values("AI_CREDITS").groupby("USER_NAME").tail(1)
+            g["TOP_UC"] = top_uc.set_index("USER_NAME")["USE_CASE"].reindex(g.index)
+            pu = _attributed(pspend).groupby("USER_NAME")["AI_CREDITS"].sum() if not pspend.empty else pd.Series(dtype=float)
+            g["CHANGE"] = _change(g["SPEND"], pu.reindex(g.index).fillna(0))
+            g = g.sort_values("SPEND", ascending=False).reset_index()
+            g["SPEND"] = scale(g["SPEND"], f)
+            table(g[["USER_NAME", "DEPT", "TYPE", "SPEND", "CHANGE", "TOP_UC", "PRODUCTS", "REQUESTS", "DAYS"]],
+                  {"USER_NAME": "User", "DEPT": "Department", "TYPE": "Type", "SPEND": _cr_cfg(f, "Spend"), "CHANGE": _pct_cfg("Change"),
+                   "TOP_UC": "Main use case", "PRODUCTS": "Products", "REQUESTS": st.column_config.NumberColumn("Requests", format="%d"),
+                   "DAYS": st.column_config.NumberColumn("Active days", format="%d")}, height=380)
+    un = num(spend[~spend["IS_USER_ATTRIBUTED"].fillna(False).astype(bool)], "AI_CREDITS")
+    if un > 0:
+        st.caption(f"{money(un, f)} ({un / num(spend, 'AI_CREDITS') * 100:.0f}%) has no user, mainly "
+                   f"{', '.join(spend[~spend['IS_USER_ATTRIBUTED'].fillna(False).astype(bool)]['AI_PRODUCT'].value_counts().index[:2])}. "
+                   f"It is charged to the service, and use cases still name it.")
+
+
+def _ai_models_tab(f):
+    m = load("VW_AI_APP_MODEL_DAILY", f.start, f.end)
+    if m.empty:
+        empty_for("VW_AI_APP_MODEL_DAILY", f, "model usage")
+        return
+    g = m.groupby(["AI_PRODUCT", "MODEL_NAME"], as_index=False)[
+        ["CREDITS", "INPUT_TOKENS", "CACHE_READ_TOKENS", "OUTPUT_TOKENS", "TOTAL_TOKENS", "PAGES", "CALLS"]].sum()
+    g["PER_1M"] = np.where(g["TOTAL_TOKENS"] > 0, g["CREDITS"] / g["TOTAL_TOKENS"] * 1e6, np.nan)
+    g["PER_CALL"] = np.where(g["CALLS"] > 0, g["CREDITS"] / g["CALLS"], np.nan)
+    g["CACHE"] = np.where(g["INPUT_TOKENS"] + g["CACHE_READ_TOKENS"] > 0,
+                          g["CACHE_READ_TOKENS"] / (g["INPUT_TOKENS"] + g["CACHE_READ_TOKENS"]) * 100, np.nan)
+    g["OUT_IN"] = np.where(g["INPUT_TOKENS"] > 0, g["OUTPUT_TOKENS"] / g["INPUT_TOKENS"], np.nan)
+    g["SHARE"] = g["CREDITS"] / g["CREDITS"].sum() * 100 if g["CREDITS"].sum() else 0
+    for c in ("CREDITS", "PER_1M", "PER_CALL"):
+        g[c] = scale(g[c], f)
+    g = g.sort_values("CREDITS", ascending=False)
+    tokens, cr = num(m, "TOTAL_TOKENS"), num(m, "CREDITS")
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        kpi("Tokens processed", _compact(tokens), help="Input, cached and output tokens across every AI product.")
+    with c2:
+        kpi("Average per 1M tokens", money(cr / tokens * 1e6, f) if tokens else "—",
+            help="Blended unit cost. Compare models doing the same job in the table.")
+    with c3:
+        cache = num(m, "CACHE_READ_TOKENS") / max(num(m, "INPUT_TOKENS") + num(m, "CACHE_READ_TOKENS"), 1) * 100
+        kpi("Prompt cache hit", f"{cache:.0f}%", good_when="up",
+            help="Share of input tokens served from cache. Agents and Cortex Code reuse long prompts; higher is cheaper.")
+    a, b = st.columns([1, 1.8], gap="medium")
+    with a:
+        section("Spend by model")
+        bm = g.groupby("MODEL_NAME", as_index=False)["CREDITS"].sum().assign(V=lambda d: d["CREDITS"].round(2))
+        show(chart_hbar(bm, "MODEL_NAME", "V", max_rows=10, title=unit_title(f), fmt=",.2f"))
+    with b:
+        section("Unit economics")
+        table(g[["MODEL_NAME", "AI_PRODUCT", "CALLS", "TOTAL_TOKENS", "CREDITS", "PER_1M", "PER_CALL", "CACHE", "OUT_IN", "SHARE"]],
+              {"MODEL_NAME": "Model", "AI_PRODUCT": "Product", "CALLS": st.column_config.NumberColumn("Calls", format="%d"),
+               "TOTAL_TOKENS": st.column_config.NumberColumn("Tokens", format="%d"), "CREDITS": _cr_cfg(f, "Spend"),
+               "PER_1M": _cr_cfg(f, "Per 1M tokens", 3), "PER_CALL": _cr_cfg(f, "Per call", 4),
+               "CACHE": st.column_config.NumberColumn("Cache hit", format="%.0f%%"),
+               "OUT_IN": st.column_config.NumberColumn("Output ÷ input", format="%.2f"), "SHARE": _share_cfg()}, height=380)
+    st.caption("A smaller model for classification, extraction or summaries is usually the largest AI saving. "
+               "Agent and Cortex Code tokens are split per model from their granular token arrays.")
+
+
+def _ai_agents_tab(f, spend, pspend):
+    a_ = spend[spend["AI_PRODUCT"].isin(AGENT_PRODUCTS)] if not spend.empty else spend
+    if a_.empty:
+        empty("No agent usage in this period", "Cortex Agents and Snowflake Intelligence / CoWork usage appears here.")
+        return
+    a_ = a_.assign(AGENT=a_["OBJECT_NAME"].fillna("(no agent object)"))
+    llm = a_["COST_CLASS"].eq("AI_SERVICE")
+    g = a_.groupby("AGENT").agg(PRODUCT=("AI_PRODUCT", "first"), DEPT=("DEPARTMENT", lambda s: s.value_counts().index[0]),
+                                LAST=("USAGE_DATE", "max"))
+    g["LLM"] = a_[llm].groupby("AGENT")["AI_CREDITS"].sum()
+    g["TOOLS"] = a_[~llm].groupby("AGENT")["AI_CREDITS"].sum()
+    g["REQ"] = a_[llm].groupby("AGENT")["REQUESTS"].sum()
+    g["PEOPLE"] = _attributed(a_).groupby("AGENT")["USER_NAME"].nunique()
+    g = g.fillna({"LLM": 0, "TOOLS": 0, "REQ": 0, "PEOPLE": 0})
+    g["TOTAL"] = g["LLM"] + g["TOOLS"]
+    pa = pspend[pspend["AI_PRODUCT"].isin(AGENT_PRODUCTS)] if not pspend.empty else pspend
+    pg = pa.assign(AGENT=pa["OBJECT_NAME"].fillna("(no agent object)")).groupby("AGENT")["AI_CREDITS"].sum() if not pa.empty else pd.Series(dtype=float)
+    g["CHANGE"] = _change(g["TOTAL"], pg.reindex(g.index).fillna(0))
+    g["PER_REQ"] = np.where(g["REQ"] > 0, g["TOTAL"] / g["REQ"], np.nan)
+    g["TOOL_SHARE"] = np.where(g["TOTAL"] > 0, g["TOOLS"] / g["TOTAL"] * 100, np.nan)
+    g = g.sort_values("TOTAL", ascending=False).reset_index()
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        kpi("Agent spend", money(num(g, "TOTAL"), f), help="Model tokens plus the warehouse credits of SQL the agents ran as tools.")
+    with c2:
+        kpi("Requests", _compact(num(g, "REQ")), help="Agent requests in the period.")
+    with c3:
+        kpi("Per request", money(num(g, "TOTAL") / num(g, "REQ"), f) if num(g, "REQ") else "—",
+            help="Average all-in cost of one agent request.")
+    a, b = st.columns([1.4, 1], gap="medium")
+    with a:
+        grain = grain_for(f.days)
+        d = _top_other(a_, "AGENT", "AI_CREDITS", 6)
+        d = d.assign(BUCKET=bucket(d["USAGE_DATE"], grain)).groupby(["BUCKET", "AGENT"], as_index=False)["AI_CREDITS"].sum()
+        d["VALUE"] = scale(d["AI_CREDITS"], f)
+        section(f"{grain_word(grain)} spend by agent")
+        show(chart_stacked(d, "BUCKET", "VALUE", "AGENT", grain, height=280, y_title=unit_title(f)))
+    with b:
+        section("Where the money goes", "Model tokens vs SQL tools")
+        mm = g.melt(id_vars="AGENT", value_vars=["LLM", "TOOLS"], var_name="Part", value_name="C")
+        mm["Part"] = mm["Part"].map({"LLM": "Model tokens", "TOOLS": "SQL tools (warehouse)"})
+        mm["V"] = scale(mm["C"], f)
+        top = list(g["AGENT"].head(8))
+        ch = alt.Chart(mm[mm["AGENT"].isin(top)]).mark_bar(cornerRadiusEnd=2).encode(
+            y=alt.Y("AGENT:N", sort=top, axis=alt.Axis(title=None, ticks=False, domain=False, labelLimit=180)),
+            x=alt.X("sum(V):Q", axis=_axis(unit_title(f), "~s")),
+            color=alt.Color("Part:N", scale=alt.Scale(domain=["Model tokens", "SQL tools (warehouse)"], range=["#9b5de5", "#f0a020"]), legend=LEGEND()),
+            tooltip=["AGENT", "Part", alt.Tooltip("sum(V):Q", format=",.2f")])
+        show(_style(ch.properties(height=max(180, 44 * len(top) + 60))))
+    for c in ("LLM", "TOOLS", "TOTAL", "PER_REQ"):
+        g[c] = scale(g[c], f)
+    table(g[["AGENT", "PRODUCT", "TOTAL", "CHANGE", "LLM", "TOOLS", "TOOL_SHARE", "REQ", "PER_REQ", "PEOPLE", "DEPT", "LAST"]],
+          {"AGENT": "Agent", "PRODUCT": "Product", "TOTAL": _cr_cfg(f, "Spend"), "CHANGE": _pct_cfg("Change"),
+           "LLM": _cr_cfg(f, "Model"), "TOOLS": _cr_cfg(f, "SQL tools"), "TOOL_SHARE": st.column_config.NumberColumn("Tools %", format="%.0f%%"),
+           "REQ": st.column_config.NumberColumn("Requests", format="%d"), "PER_REQ": _cr_cfg(f, "Per request", 4),
+           "PEOPLE": st.column_config.NumberColumn("People", format="%d"), "DEPT": "Main department",
+           "LAST": st.column_config.DateColumn("Last used", format="D MMM YYYY")})
+
+
+def _ai_code_tab(f, spend, pspend):
+    c_ = spend[spend["AI_PRODUCT"].eq("Cortex Code")] if not spend.empty else spend
+    if c_.empty:
+        empty("No Cortex Code usage in this period", "Cortex Code in Snowsight, the CLI and the desktop app appears here.")
+        return
+    pc = pspend[pspend["AI_PRODUCT"].eq("Cortex Code")] if not pspend.empty else pspend
+    users_n, pusers_n = c_["USER_NAME"].nunique(), (pc["USER_NAME"].nunique() if not pc.empty else 0)
+    tot = num(c_, "AI_CREDITS")
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        kpi("Developers", f"{users_n}", delta_text(users_n, pusers_n, f) if f.compare else None, good_when="up")
+    with c2:
+        kpi("Spend", money(tot, f), delta_text(tot, num(pc, "AI_CREDITS"), f))
+    with c3:
+        kpi("Per developer", money(tot / users_n, f) if users_n else "—", help="Spend divided by developers active in the period.")
+    with c4:
+        kpi("Requests", _compact(num(c_, "REQUESTS")))
+    a, b = st.columns([1.3, 1], gap="medium")
+    with a:
+        grain = grain_for(f.days)
+        d = c_.assign(BUCKET=bucket(c_["USAGE_DATE"], grain)).groupby(["BUCKET", "SURFACE"], as_index=False)["AI_CREDITS"].sum()
+        d["VALUE"] = scale(d["AI_CREDITS"], f)
+        section(f"{grain_word(grain)} spend by surface")
+        show(chart_stacked(d, "BUCKET", "VALUE", "SURFACE", grain, height=260, y_title=unit_title(f)))
+    with b:
+        section("Developers, last 30 days")
+        cu = load("VW_AI_CORTEX_CODE_USERS")
+        if cu.empty:
+            empty_for("VW_AI_CORTEX_CODE_USERS")
+        else:
+            cu = cu.sort_values("CREDITS_30D", ascending=False).assign(V=lambda d: scale(d["CREDITS_30D"], f))
+            table(cu[["USER_NAME", "DEPARTMENT", "V", "ACTIVE_DAYS_30D", "SURFACES", "FIRST_USE"]],
+                  {"USER_NAME": "User", "DEPARTMENT": "Department", "V": _cr_cfg(f, "30-day spend"),
+                   "ACTIVE_DAYS_30D": st.column_config.NumberColumn("Days active", format="%d"), "SURFACES": "Surfaces",
+                   "FIRST_USE": st.column_config.DateColumn("Since", format="MMM YYYY")}, height=260)
+
+
+def _ai_queries_tab(f):
+    q = load("VW_AI_APP_TOP_QUERIES", f.start, f.end)
+    if q.empty:
+        empty_for("VW_AI_APP_TOP_QUERIES", f, "AI SQL queries")
+        return
+    q = q.sort_values("TOTAL_CREDITS", ascending=False).head(60).reset_index(drop=True)
+    q["WH_SHARE"] = np.where(q["TOTAL_CREDITS"] > 0, q["WAREHOUSE_CREDITS"] / q["TOTAL_CREDITS"] * 100, np.nan)
+    shown = q.copy()
+    for c in ("AI_CREDITS", "WAREHOUSE_CREDITS", "TOTAL_CREDITS"):
+        shown[c] = scale(shown[c], f)
+    section("Most expensive AI queries", "AI credits plus the warehouse credits of the same query. Select one for its SQL.")
+    ev = table(shown[["FIRST_SEEN", "USER_NAME", "USE_CASE", "FUNCTIONS", "MODELS", "TOTAL_CREDITS", "AI_CREDITS",
+                      "WAREHOUSE_CREDITS", "WH_SHARE", "WAREHOUSE_NAME", "ELAPSED_SECONDS"]],
+               {"FIRST_SEEN": st.column_config.DatetimeColumn("When", format="D MMM, HH:mm"), "USER_NAME": "User",
+                "USE_CASE": "Use case", "FUNCTIONS": "Functions", "MODELS": "Model", "TOTAL_CREDITS": _cr_cfg(f, "Total", 3),
+                "AI_CREDITS": _cr_cfg(f, "AI", 3), "WAREHOUSE_CREDITS": _cr_cfg(f, "Warehouse", 3),
+                "WH_SHARE": st.column_config.NumberColumn("Warehouse %", format="%.0f%%"), "WAREHOUSE_NAME": "Warehouse",
+                "ELAPSED_SECONDS": st.column_config.NumberColumn("Seconds", format="%.0f")},
+               height=360, key="ai_q_table", select=True)
+    try:
+        sel = ev.selection.rows if ev is not None else []
+    except Exception:
+        sel = []
+    if sel:
+        r = q.iloc[sel[0]]
+        md(st, f"<span class='ci-note'>Query <code>{r['QUERY_ID']}</code> · {r['WAREHOUSE_NAME']} ({r.get('WAREHOUSE_SIZE') or ''}) · "
+               f"{int(r.get('ROWS_PRODUCED') or 0):,} rows · {r.get('EXECUTION_STATUS') or ''}</span>")
+        st.code(str(r.get("QUERY_TEXT_PREVIEW") or ""), language="sql")
+    else:
+        st.caption("When the warehouse share is high, the AI call is cheap but the SQL around it is not: filter rows before calling the model.")
+
+
+def _ai_alerts_tab(f):
+    an = load("VW_AI_DAILY_ANOMALIES", f.start, f.end)
+    ru = load("VW_AI_NEW_AND_RISING_USERS")
+    a, b = st.columns([1.4, 1], gap="medium")
+    with a:
+        section("Daily spend against its 28-day baseline")
+        if an.empty:
+            empty_for("VW_AI_DAILY_ANOMALIES", f, "AI spend")
+        else:
+            flagged = an[an["IS_SPIKE"].fillna(False).astype(bool) | an["IS_NEW_SPEND"].fillna(False).astype(bool)
+                         | an["IS_DROP_TO_ZERO"].fillna(False).astype(bool)]
+            prods = list(an.groupby("AI_PRODUCT")["CREDITS"].sum().sort_values(ascending=False).index)
+            default = flagged.sort_values("USAGE_DATE")["AI_PRODUCT"].iloc[-1] if not flagged.empty else prods[0]
+            p = st.selectbox("Product", prods, index=prods.index(default), key="ai_an_prod", label_visibility="collapsed")
+            x = an[an["AI_PRODUCT"].eq(p)].copy()
+            x["V"], x["B"] = scale(x["CREDITS"], f), scale(x["BASELINE_AVG"], f)
+            x["FLAG"] = np.where(x["IS_SPIKE"].fillna(False).astype(bool), "Spike",
+                                 np.where(x["IS_NEW_SPEND"].fillna(False).astype(bool), "New spend", "Normal"))
+            bars = alt.Chart(x).mark_bar(cornerRadiusTopLeft=2, cornerRadiusTopRight=2).encode(
+                x=alt.X("yearmonthdate(USAGE_DATE):O", axis=alt.Axis(title=None, format="%d %b", labelAngle=0, labelOverlap=True,
+                                                                      labelColor=MUTED, ticks=False, domain=False)),
+                y=alt.Y("V:Q", axis=_axis(unit_title(f), "~s")),
+                color=alt.Color("FLAG:N", scale=alt.Scale(domain=["Normal", "Spike", "New spend"], range=["#9fb7d9", BAD, WARN]), legend=LEGEND()),
+                tooltip=[alt.Tooltip("USAGE_DATE:T", format="%d %b %Y"), alt.Tooltip("V:Q", title="Spend", format=",.2f"),
+                         alt.Tooltip("B:Q", title="28-day average", format=",.2f"), alt.Tooltip("Z_SCORE:Q", format=".1f"), "FLAG"])
+            line = alt.Chart(x).mark_line(color=INK, strokeDash=[4, 3], strokeWidth=1.6).encode(
+                x="yearmonthdate(USAGE_DATE):O", y="B:Q")
+            show(_style((bars + line).properties(height=260)))
+            if not flagged.empty:
+                fl = flagged.sort_values("USAGE_DATE", ascending=False).assign(
+                    KIND=lambda d: np.where(d["IS_SPIKE"].fillna(False).astype(bool), "Spike",
+                                            np.where(d["IS_NEW_SPEND"].fillna(False).astype(bool), "New spend", "Dropped to zero")),
+                    V=lambda d: scale(d["CREDITS"], f), B=lambda d: scale(d["BASELINE_AVG"], f))
+                table(fl[["USAGE_DATE", "AI_PRODUCT", "KIND", "V", "B", "Z_SCORE"]],
+                      {"USAGE_DATE": st.column_config.DateColumn("Day", format="D MMM YYYY"), "AI_PRODUCT": "Product", "KIND": "Signal",
+                       "V": _cr_cfg(f, "Spend"), "B": _cr_cfg(f, "28-day average"), "Z_SCORE": st.column_config.NumberColumn("z", format="%.1f")})
+            else:
+                st.caption("No spikes, new spend or drops in this period.")
+    with b:
+        section("New and rising users", "Last 7 days against the 4 weeks before")
+        if ru.empty:
+            empty_for("VW_AI_NEW_AND_RISING_USERS")
+        else:
+            is_new = ru["IS_NEW_USER"].fillna(False).astype(bool)
+            r = ru.assign(SIGNAL=np.where(is_new, "New", np.where(ru["GROWTH_X"].fillna(0) >= 2, "Rising", "")),
+                          GROWTH_X=ru["GROWTH_X"].where(~is_new),
+                          V=lambda d: scale(d["CREDITS_LAST_7D"], f)).sort_values("CREDITS_LAST_7D", ascending=False)
+            table(r[["USER_NAME", "SIGNAL", "V", "GROWTH_X", "DEPARTMENT", "PRODUCTS_LAST_7D"]],
+                  {"USER_NAME": "User", "SIGNAL": "Signal", "V": _cr_cfg(f, "Last 7 days"),
+                   "GROWTH_X": st.column_config.NumberColumn("× usual", format="%.1f"), "DEPARTMENT": "Department",
+                   "PRODUCTS_LAST_7D": "Products"}, height=330)
+
+
+def _ai_bill_tab(f, rec):
+    if rec.empty:
+        empty_for("VW_AI_RECONCILIATION_DAILY", f, "AI metering")
+    else:
+        met, att = num(rec, "METERED_CREDITS_USED"), num(rec, "ATTRIBUTED_AI_SERVICE_CREDITS")
+        ua = num(rec, "USER_AI_USAGE_CREDITS")
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            kpi("Billed for AI", money(met, f), help="METERING_DAILY_HISTORY rows for AI service types.")
+        with c2:
+            kpi("Found in usage views", money(att, f), help="AI service credits in the fact view, after removing double counting.")
+        with c3:
+            kpi("Gap", money(met - att, f) + (f" · {(met - att) / met * 100:.1f}%" if met else ""),
+                help="Usage Snowflake meters without per-request credits, such as the Cortex REST API, plus latency at the edges.")
+        with c4:
+            kpi("Snowflake's per-user view", money(ua, f) if ua else "—",
+                help="USER_AI_USAGE_HISTORY, available from 1 Mar 2026. A second opinion on the attributed total.")
+        x = rec.melt(id_vars="USAGE_DATE", value_vars=["METERED_CREDITS_USED", "ATTRIBUTED_AI_SERVICE_CREDITS", "USER_AI_USAGE_CREDITS"],
+                     var_name="Series", value_name="C").dropna()
+        x["Series"] = x["Series"].map({"METERED_CREDITS_USED": "Billed (metering)", "ATTRIBUTED_AI_SERVICE_CREDITS": "Found in usage views",
+                                       "USER_AI_USAGE_CREDITS": "Snowflake per-user view"})
+        x["V"] = scale(x["C"], f)
+        section("Daily: billed vs explained", "The last 2 days can be incomplete")
+        show(chart_stacked(x, "USAGE_DATE", "V", "Series", grain_for(f.days), kind="line", height=240, y_title=unit_title(f),
+                           colors={"Billed (metering)": INK, "Found in usage views": ACCENT, "Snowflake per-user view": "#14a38b"}))
+    section("Sources", "Which ACCOUNT_USAGE views fed the model at the last deploy")
+    s = load("VW_AI_SOURCE_STATUS")
+    if s.empty:
+        empty_for("VW_AI_SOURCE_STATUS")
+    else:
+        s = s.assign(STATE=s["STATUS"].map({"LIVE": "Live", "PLACEHOLDER": "Placeholder"}).fillna(s["STATUS"]),
+                     C=lambda d: scale(d["COUNTED_CREDITS"], f)).sort_values(["STATUS", "TARGET_VIEW"], ascending=[False, True])
+        table(s[["TARGET_VIEW", "STATE", "SOURCE_USED", "ROW_COUNT", "FIRST_ROW", "LAST_ROW", "HOURS_SINCE_LAST_ROW", "C", "MESSAGE"]],
+              {"TARGET_VIEW": "View", "STATE": "State", "SOURCE_USED": "ACCOUNT_USAGE source",
+               "ROW_COUNT": st.column_config.NumberColumn("Rows", format="%d"),
+               "FIRST_ROW": st.column_config.DateColumn("From", format="D MMM YYYY"), "LAST_ROW": st.column_config.DatetimeColumn("Latest", format="D MMM, HH:mm"),
+               "HOURS_SINCE_LAST_ROW": st.column_config.NumberColumn("Hours behind", format="%.1f"), "C": _cr_cfg(f, "Counted (all time)"),
+               "MESSAGE": st.column_config.TextColumn("Why it is a placeholder", width="large")}, height=320)
 
 
 # -----------------------------------------------------------------------------
@@ -2343,7 +3329,9 @@ def page_health():
             "- ACCOUNT_USAGE lags 45 minutes to 3 hours, so today is always partial and excluded from run-rates.\n"
             "- Credits are metered before the daily cloud-services rebate. Billed credits can be up to 10% of compute lower.\n"
             "- Per-user spend is query-attributed compute; idle warehouse time is not assigned to anyone.\n"
-            "- Savings figures are estimates from the last 30 days. Validate them before reporting.")
+            "- Savings figures are estimates from the last 30 days. Validate them before reporting.\n"
+            "- AI spend comes from the AI view layer (ai_spend_views.sql). AI / Cortex → Views & setup lists every view, "
+            "whether it is deployed, and its definition.")
 
 
 # =============================================================================
@@ -2355,7 +3343,7 @@ PAGE_META = {  # title: (subtitle, uses the date range)
     "Savings": ("Every recommendation in one list, ranked by estimated monthly savings (last 30 days).", False),
     "Warehouses": ("Every warehouse at a glance. Select one for its detail.", True),
     "Queries": ("Volume, failures, queueing and the statements worth fixing.", True),
-    "AI / Cortex": ("Cortex spend by product, model and person.", True),
+    "AI / Cortex": ("Every AI cost by use case, team, model and agent, checked against the bill.", True),
     "Platform": ("Storage, serverless features, containers and data transfer.", True),
     "Budget & forecast": ("This month against budget, with forecast, spikes and guardrails.", False),
     "Access": ("Accounts, MFA and sign-ins.", True),
