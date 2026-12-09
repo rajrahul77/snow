@@ -21,10 +21,12 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.2.0"
 SCHEMA = "ECOMMERCE_DEV.COST_ANALYTICS"
 CACHE_TTL = 600            # seconds; shared by every viewer of the app
 FAILURE_TTL = 60           # a failed source is retried after this many seconds
+QUERY_TIMEOUT_S = 90       # no single read may hold the app longer than this (Snowflake cancels it)
+SLOW_RETRY_S = 900         # a view that timed out is not tried again (by anyone) for this long
 STORAGE_USD_PER_TB = 23.0  # on-demand AWS US storage list price, used for storage savings estimates
 
 st.set_page_config(page_title="Cost Intelligence", page_icon=":material/insights:",
@@ -189,9 +191,31 @@ def _connect():
     try:
         conn = st.connection("snowflake")
         conn.query("SELECT 1 AS OK", ttl=0)
+        _set_statement_timeout(conn)
         return conn
     except Exception:
         return None
+
+
+def _set_statement_timeout(conn):
+    """Cap every query this app runs. A slow view then fails fast (and is retried later) instead of
+    freezing the page; Snowflake cancels the query, so it stops using the warehouse too."""
+    sql = f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {int(QUERY_TIMEOUT_S)}"
+    for run in (lambda: conn.cursor().execute(sql),
+                lambda: conn.session().sql(sql).collect(),
+                lambda: conn.query(sql, ttl=0)):
+        try:
+            run()
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def is_timeout(view):
+    """True when the last read of a view was cancelled for taking too long."""
+    err = str(st.session_state.get("_loads", {}).get(view, {}).get("Error", "")).lower()
+    return any(w in err for w in ("timeout", "timed out", "canceled", "cancelled"))
 
 
 def backend():
@@ -289,6 +313,12 @@ def _fetch(view, start, end, role, source):
     return df, round(time.perf_counter() - t0, 3), datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
 
 
+@st.cache_resource(show_spinner=False)
+def _slow_views():
+    """Shared by every session: views that recently hit the statement timeout -> (when, message)."""
+    return {}
+
+
 def load(view, start=None, end=None):
     """Read a view for a date window. Never raises; failures are recorded for Data health."""
     if view not in VIEWS:
@@ -297,6 +327,14 @@ def load(view, start=None, end=None):
     failed = st.session_state.setdefault("_failed", {})
     key = (view, start, end)
     if key in failed and time.time() - failed[key][0] < FAILURE_TTL:
+        return pd.DataFrame()
+    slow = _slow_views().get(view)
+    if slow and time.time() - slow[0] < SLOW_RETRY_S:
+        # Someone waited QUERY_TIMEOUT_S for this view moments ago; don't make this viewer wait again.
+        registry[view] = {"Source": view, "Status": "Failed", "Rows": 0,
+                          "Window": f"{start} → {end}" if start else "Fixed / snapshot",
+                          "Latest data": "", "Query seconds": None, "This view seconds": None,
+                          "Served from": "", "Fetched": "", "Error": slow[1]}
         return pd.DataFrame()
     t0 = time.perf_counter()
     try:
@@ -313,10 +351,13 @@ def load(view, start=None, end=None):
                           "Served from": "Cache" if took < 0.05 else "Snowflake" if not is_demo() else "Sample data",
                           "Fetched": fetched, "Error": ""}
         failed.pop(key, None)
+        _slow_views().pop(view, None)
         return df
     except Exception as exc:
         failed[key] = (time.time(), type(exc).__name__)
         msg = str(exc).split("\n")[0][:160]
+        if any(w in str(exc).lower() for w in ("timeout", "timed out", "canceled", "cancelled")):
+            _slow_views()[view] = (time.time(), f"{type(exc).__name__}: {msg}")
         registry[view] = {"Source": view, "Status": "Failed", "Rows": 0,
                           "Window": f"{start} → {end}" if start else "Fixed / snapshot",
                           "Latest data": "", "Query seconds": None, "This view seconds": None,
@@ -935,6 +976,7 @@ AI_SPEND_VIEWS = {  # view -> date column (None = snapshot). Registered in VIEWS
     "VW_AI_APP_TOP_QUERIES": "USAGE_DATE", "VW_AI_DAILY_ANOMALIES": "USAGE_DATE",
     "VW_AI_RECONCILIATION_DAILY": "USAGE_DATE", "VW_AI_NEW_AND_RISING_USERS": None,
     "VW_AI_MTD_FORECAST": None, "VW_AI_SOURCE_STATUS": None, "VW_AI_CORTEX_CODE_USERS": None,
+    "VW_AI_REFRESH_LOG": None,
 }
 VIEWS.update(AI_SPEND_VIEWS)
 
@@ -1194,6 +1236,14 @@ def _ai_layer_demo(rng, days, end, svc_series):
         "SURFACES": g.SURFACE.apply(lambda s: ", ".join(sorted(s.unique()))), "REQUESTS": g.REQUESTS.sum(),
         "CREDITS_TOTAL": g.AI_CREDITS.sum(), "CREDITS_30D": cc[r30].groupby("USER_NAME").AI_CREDITS.sum(),
     }).reset_index().fillna({"ACTIVE_DAYS_30D": 0, "CREDITS_30D": 0}).assign(USD_30D=lambda d: d.CREDITS_30D * 3)
+
+    # Refresh history: the first full load, then the 3-hourly task
+    now = pd.Timestamp(end) + pd.Timedelta(days=1, hours=13, minutes=7)
+    runs = [(now - pd.Timedelta(hours=3 * k), 3, int(rng.integers(900, 2600)), float(rng.uniform(.6, 1.8))) for k in range(16)]
+    runs.append((now - pd.Timedelta(hours=3 * 16 + 1), 366, len(daily) * 37, 7.4))
+    out["VW_AI_REFRESH_LOG"] = pd.DataFrame(
+        [(t, t + pd.Timedelta(minutes=m), round(m, 1), "OK", d, n, None) for t, d, n, m in runs],
+        columns=["STARTED_AT", "FINISHED_AT", "MINUTES", "STATUS", "DAYS_BACK", "FACT_ROWS", "MESSAGE"])
     return out
 
 
@@ -2435,17 +2485,27 @@ def ai_script():
     return ""
 
 
-def ai_layer(name):
+MATERIALIZED = {"VW_AI_APP_DAILY", "VW_AI_APP_MODEL_DAILY", "VW_AI_QUERY_TCO", "VW_AI_DAILY_ANOMALIES",
+                "VW_AI_NEW_AND_RISING_USERS", "VW_AI_MTD_FORECAST", "VW_AI_CORTEX_CODE_USERS",
+                "VW_AI_RECONCILIATION_DAILY", "VW_AI_SOURCE_STATUS", "VW_AI_REFRESH_LOG", "VW_AI_USAGE_FACT"}
+
+
+def ai_layer(name, logical=False):
+    if name.endswith("_CALC") and name.startswith("VW_AI__"):
+        return ai_layer("VW_AI_" + name[len("VW_AI__"):-len("_CALC")], logical=True) + " (live calculation)"
+    if name in MATERIALIZED and name != "VW_AI_USAGE_FACT" and not logical:
+        return "6 · Fast path (table)"
     if name.startswith("VW_AI_SRC_") or name == "VW_AI__EMPTY_SOURCE":
         return "1 · Source"
     if name in ("VW_AI_USAGE_ALL", "VW_AI_USER_DIM", "VW_AI_CREDIT_PRICE", "VW_AI__USAGE_ENRICHED",
-                "VW_AI__USE_CASE_MATCH", "VW_AI_USAGE_FACT"):
+                "VW_AI__USE_CASE_MATCH", "VW_AI_USAGE_FACT", "VW_AI_USAGE_FACT_LIVE"):
         return "2 · Fact"
     if name == "VW_AI_MODEL_TOKENS":
         return "3 · Model grain"
     if name.startswith("VW_AI_APP_"):
         return "4b · Dashboard"
-    if name in ("VW_AI_METERED_DAILY", "VW_AI_RECONCILIATION_DAILY", "VW_AI_RECON_BY_SERVICE_MONTHLY", "VW_AI_SOURCE_STATUS"):
+    if name in ("VW_AI_METERED_DAILY", "VW_AI_RECONCILIATION_DAILY", "VW_AI_RECON_BY_SERVICE_MONTHLY", "VW_AI_SOURCE_STATUS",
+                "VW_AI_REFRESH_LOG"):
         return "5 · Bill check"
     return "4 · Analysis"
 
@@ -2488,11 +2548,11 @@ def ai_view_ddl(name, source):
         return None
 
 
-def _ai_views_tab(f):
+def _ai_views_tab(f, read_status=True):
     text = ai_script()
     script = ai_script_catalog(text) if text else {}
     inv = ai_view_inventory(backend())
-    status = load("VW_AI_SOURCE_STATUS")
+    status = load("VW_AI_SOURCE_STATUS") if read_status else pd.DataFrame()
     deployed = set(inv["TABLE_NAME"]) if inv is not None and not inv.empty else set()
     names = sorted(set(script) | deployed, key=lambda n: (ai_layer(n), n))
     if not names:
@@ -2560,6 +2620,15 @@ def _ai_views_tab(f):
                 st.caption(f"Placeholder since the last deploy: {txt(s.get('MESSAGE'))[:300]}")
             else:
                 st.caption(f"Live from {s.get('SOURCE_USED')}.")
+    rl = load("VW_AI_REFRESH_LOG") if read_status else pd.DataFrame()
+    if not rl.empty:
+        section("Refresh history", "REFRESH_AI_SPEND runs every 3 hours and re-loads the last 3 days")
+        rl = rl.assign(MESSAGE=rl["MESSAGE"].map(lambda v: txt(v)))
+        table(rl.sort_values("STARTED_AT", ascending=False).head(12)[["STARTED_AT", "STATUS", "MINUTES", "DAYS_BACK", "FACT_ROWS", "MESSAGE"]],
+              {"STARTED_AT": st.column_config.DatetimeColumn("Started", format="D MMM, HH:mm"), "STATUS": "Status",
+               "MINUTES": st.column_config.NumberColumn("Minutes", format="%.1f"),
+               "DAYS_BACK": st.column_config.NumberColumn("Days re-loaded", format="%d"),
+               "FACT_ROWS": st.column_config.NumberColumn("Rows", format="%d"), "MESSAGE": "Error"}, height=220)
     section("Deploy or update the views")
     d1, d2 = st.columns([1, 2], gap="medium")
     with d1:
@@ -2569,8 +2638,11 @@ def _ai_views_tab(f):
         st.caption(f"{len(text.splitlines()):,} lines · {len(script)} views" if text else f"{AI_SCRIPT_NAME} is not bundled with the app.")
     with d2:
         md(st, f"1. Open the script in a Snowsight worksheet as ACCOUNTADMIN and choose **Run All**. It is safe to re-run.\n"
-               f"2. Set your credit price in `AI_CREDIT_PRICE` and add use-case rules to `AI_USE_CASE_MAP`.\n"
-               f"3. Press **Refresh data** in the sidebar. This page switches to the full view automatically.\n\n"
+               f"2. The script ends by loading a year of data into tables (a few minutes) and starting a task that "
+               f"refreshes them every 3 hours. The dashboard only reads those tables, so it stays fast.\n"
+               f"3. Set your credit price in `AI_CREDIT_PRICE` and add use-case rules to `AI_USE_CASE_MAP`. They apply "
+               f"from the next refresh, or right away with `CALL REFRESH_AI_SPEND(366, 35);`.\n"
+               f"4. Press **Refresh data** in the sidebar.\n\n"
                f"The app stays read-only: it never runs DDL. Views are created in `{SCHEMA}`.")
 
 
@@ -2580,6 +2652,17 @@ def _ai_views_tab(f):
 def page_ai():
     f = Filters()
     daily = load("VW_AI_APP_DAILY", f.fetch_start, f.end)
+    if source_failed("VW_AI_APP_DAILY") and is_timeout("VW_AI_APP_DAILY"):
+        st.warning("The AI views are answering too slowly, so the app stopped waiting after "
+                   f"{QUERY_TIMEOUT_S} seconds. This happens with the first version of ai_spend_views.sql, which computed "
+                   "everything live. Re-run the latest script once: it stores the results in tables that refresh "
+                   "every 3 hours, and this page then loads in seconds.", icon=":material/speed:")
+        t1, t2 = st.tabs(["AI spend (basic)", "Views & setup"])
+        with t1:
+            page_ai_legacy()
+        with t2:
+            _ai_views_tab(f, read_status=False)
+        return
     if source_failed("VW_AI_APP_DAILY"):
         st.info("The AI spend views are not deployed in this account yet, so this page shows the basic AI view from metering. "
                 "Deploy them from the **Views & setup** tab to get use cases, teams, agents, models, query cost and the bill check.",
@@ -2595,6 +2678,7 @@ def page_ai():
         dims = ["AI_PRODUCT", "COST_CLASS", "SERVICE_TYPE", "SURFACE", "USER_NAME", "DEPARTMENT", "USE_CASE",
                 "USE_CASE_SOURCE", "BUSINESS_UNIT"]
         daily = daily.fillna({c: "(none)" for c in dims if c in daily.columns})
+    _ai_refresh_note()
     cur = between(daily, "USAGE_DATE", f.start, f.end)
     prev = between(daily, "USAGE_DATE", f.pstart, f.pend)
     spend = cur[cur["COST_CLASS"].isin(SPEND_CLASSES)] if not cur.empty else cur
@@ -2638,27 +2722,43 @@ def page_ai():
 
     _ai_alert_strip(f)
 
-    tabs = st.tabs(["Spend", "Use cases", "Teams & people", "Models", "Agents", "Cortex Code", "Queries", "Alerts", "Bill check", "Views & setup"])
-    with tabs[0]:
-        _ai_spend_tab(f, cur, spend, pspend)
-    with tabs[1]:
-        _ai_use_case_tab(f, spend, pspend)
-    with tabs[2]:
-        _ai_people_tab(f, spend, pspend)
-    with tabs[3]:
-        _ai_models_tab(f)
-    with tabs[4]:
-        _ai_agents_tab(f, spend, pspend)
-    with tabs[5]:
-        _ai_code_tab(f, spend, pspend)
-    with tabs[6]:
-        _ai_queries_tab(f)
-    with tabs[7]:
-        _ai_alerts_tab(f)
-    with tabs[8]:
-        _ai_bill_tab(f, rec)
-    with tabs[9]:
-        _ai_views_tab(f)
+    # Only the chosen section runs: tabs would build all ten (and read all their data) on every click.
+    sections = {
+        "Spend": lambda: _ai_spend_tab(f, cur, spend, pspend),
+        "Use cases": lambda: _ai_use_case_tab(f, spend, pspend),
+        "Teams & people": lambda: _ai_people_tab(f, spend, pspend),
+        "Models": lambda: _ai_models_tab(f),
+        "Agents": lambda: _ai_agents_tab(f, spend, pspend),
+        "Cortex Code": lambda: _ai_code_tab(f, spend, pspend),
+        "Queries": lambda: _ai_queries_tab(f),
+        "Alerts": lambda: _ai_alerts_tab(f),
+        "Bill check": lambda: _ai_bill_tab(f, rec),
+        "Views & setup": lambda: _ai_views_tab(f),
+    }
+    pick = st.segmented_control("Section", list(sections), key="ai_section", default="Spend",
+                                label_visibility="collapsed") or "Spend"
+    sections[pick]()
+
+
+def _ai_refresh_note():
+    """One line on how fresh the materialized AI tables are, or what to run when they are empty."""
+    log = load("VW_AI_REFRESH_LOG")
+    if log.empty or "STATUS" not in log.columns:
+        if not source_failed("VW_AI_REFRESH_LOG"):
+            st.info("The AI tables have not been loaded yet. In a worksheet run "
+                    "`CALL " + SCHEMA + ".REFRESH_AI_SPEND(366, 35);` once; the task keeps them fresh after that.",
+                    icon=":material/hourglass_top:")
+        return
+    log = log.sort_values("STARTED_AT", ascending=False)
+    ok = log[log["STATUS"].eq("OK")]
+    last = log.iloc[0]
+    if txt(last["STATUS"]) != "OK":
+        st.warning(f"The last AI refresh failed at {pd.Timestamp(last['STARTED_AT']):%d %b %H:%M}: "
+                   f"{txt(last.get('MESSAGE'))[:220]}. Showing data from the last good run.", icon=":material/sync_problem:")
+    if not ok.empty:
+        t = pd.Timestamp(ok.iloc[0]["FINISHED_AT"])
+        st.caption(f"AI data refreshed {t:%d %b %H:%M} (refreshes every 3 hours; "
+                   f"last run took {numv(ok.iloc[0].get('MINUTES')):.1f} min).")
 
 
 def _ai_alert_strip(f):

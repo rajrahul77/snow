@@ -1,8 +1,21 @@
 # AI spend view layer
 
-`ai_spend_views.sql` builds 59 views in `ECOMMERCE_DEV.COST_ANALYTICS`. Together they cover every AI cost Snowflake records in `ACCOUNT_USAGE`, joined and laid out in one common shape.
+`ai_spend_views.sql` builds 69 views in `ECOMMERCE_DEV.COST_ANALYTICS`. Together they cover every AI cost Snowflake records in `ACCOUNT_USAGE`, joined and laid out in one common shape.
 
-**To deploy:** open the file in a Snowsight worksheet, run it as ACCOUNTADMIN, and click **Run All**. You can run it again safely: it creates the config tables only if they are missing, and it replaces the views.
+**To deploy:** open the file in a Snowsight worksheet, run it as ACCOUNTADMIN, and click **Run All**. You can run it again safely: it creates the config tables only if they are missing, and it replaces the views. The last step loads a year of data once (a few minutes); a task then keeps it fresh every 3 hours.
+
+## How it stays fast
+
+Views over `ACCOUNT_USAGE` are recomputed on every read, so a dashboard that read them directly could wait many minutes. That was the problem with v2.1. Now:
+
+- `REFRESH_AI_SPEND(DAYS_BACK, TCO_DAYS)` reads `ACCOUNT_USAGE` once and writes the results to tables:
+  - `AI_USAGE_FACT_HISTORY`: the fact. Each run re-loads the last `DAYS_BACK` days and keeps older rows forever, so it also outlives the 365-day retention.
+  - `AI_SNAP_*`: small pre-aggregated tables behind each view the dashboard reads.
+- The task `REFRESH_AI_SPEND` runs `CALL REFRESH_AI_SPEND(3, 35)` every 3 hours.
+- Public views keep their names and columns (`VW_AI_USAGE_FACT`, `VW_AI_APP_DAILY` and the rest), but now read those tables. The live logic is in `VW_AI_USAGE_FACT_LIVE` and the `VW_AI__*_CALC` views, which only the procedure reads.
+- `VW_AI_REFRESH_LOG` records every run: when it ran, how long it took, how many rows, and any error.
+- The app caps each query at 90 seconds. A view that times out is skipped for 15 minutes for every viewer.
+- The AI page only builds the section you open.
 
 ## How it is built
 
@@ -77,7 +90,8 @@ SELECT * FROM VW_AI_EXECUTIVE_MONTHLY ORDER BY MONTH DESC;
 - When an agent's SQL tool itself calls an AI function, that query's warehouse credits can be counted twice: once in agent tool SQL and once in query attribution.
 - The views are not yet tested on a live account. They are checked by parsing only.
 - `VW_AI_MODEL_TOKENS` matches each agent's TOKENS_GRANULAR to CREDITS_GRANULAR by array position.
-- `ACCOUNT_USAGE` keeps 365 days. Resume the `REFRESH_AI_USAGE_HISTORY` task to keep data longer.
+- Data is up to about 3 hours plus ACCOUNT_USAGE latency (45 min to 3 h) behind.
+- Per-query cost (QUERY_HISTORY) is loaded for the last 35 days on the first load and builds up from there.
 
 ## Regenerating
 

@@ -23,6 +23,7 @@ emit(f"""-- ====================================================================
 -- Target schema : {SCHEMA}      (change the USE statements below to move it)
 -- Run as        : ACCOUNTADMIN, or a role with IMPORTED PRIVILEGES on SNOWFLAKE
 -- How to run    : open in a Snowsight worksheet and use "Run All". Safe to re-run.
+--                 The last step loads a year of data once (a few minutes); after that a task keeps it fresh.
 -- ============================================================================
 --
 -- LAYERS
@@ -39,7 +40,9 @@ emit(f"""-- ====================================================================
 --                      top spend items, anomalies, new/rising users, MTD forecast,
 --                      provisioned throughput, guardrails, executive summary
 --   5  Reconciliation  vs METERING_DAILY_HISTORY and USER_AI_USAGE_HISTORY, source health
---   6  Optional        history table + daily task to keep AI usage beyond the 365-day retention
+--   6  Fast path       REFRESH_AI_SPEND() + a task every 3 hours materialize the fact and every
+--                      view the dashboard reads into tables. Dashboards never touch ACCOUNT_USAGE.
+--                      The fact table keeps history beyond the 365-day retention.
 --
 -- COST CLASSES (column COST_CLASS)
 --   AI_SERVICE  Cortex / AI service credits billed as AI services          -> counted as AI spend
@@ -57,7 +60,7 @@ emit(f"""-- ====================================================================
 --   * Always total with  SUM(AI_SPEND_CREDITS)  or  WHERE IS_AI_SPEND.
 --
 -- LATENCY: ACCOUNT_USAGE is 45 min - 3 h behind; agent tool SQL and model serving up to 8 h.
--- RETENTION: 365 days. Use layer 6 to keep longer history.
+-- RETENTION: ACCOUNT_USAGE keeps 365 days. AI_USAGE_FACT_HISTORY keeps everything it has loaded.
 -- ============================================================================
 
 USE ROLE ACCOUNTADMIN;
@@ -288,40 +291,36 @@ SELECT
 FROM base;
 """)
 
-emit("""CREATE OR REPLACE VIEW VW_AI__USE_CASE_MATCH
-  COMMENT = 'Internal: best AI_USE_CASE_MAP rule per distinct attribute combination'
-AS
-WITH k AS (
+def fact_select(src, extra=""):
+    """The fact SELECT over an enriched relation. Used by the live view and by REFRESH_AI_SPEND (on a staged copy)."""
+    return f"""WITH k AS (
     SELECT UC_KEY,
            ANY_VALUE(QUERY_TAG) AS QUERY_TAG, ANY_VALUE(OBJECT_NAME) AS OBJECT_NAME,
            ANY_VALUE(ROLE_NAME) AS ROLE_NAME, ANY_VALUE(USER_NAME) AS USER_NAME,
            ANY_VALUE(DEPARTMENT) AS DEPARTMENT, ANY_VALUE(AI_PRODUCT) AS AI_PRODUCT,
            ANY_VALUE(FUNCTION_NAME) AS FUNCTION_NAME, ANY_VALUE(MODEL_NAME) AS MODEL_NAME,
            ANY_VALUE(WAREHOUSE_NAME) AS WAREHOUSE_NAME
-    FROM VW_AI__USAGE_ENRICHED
+    FROM {src}
     GROUP BY UC_KEY
+),
+uc AS (
+    SELECT k.UC_KEY, m.USE_CASE, m.BUSINESS_UNIT, m.OWNER
+    FROM k
+    JOIN AI_USE_CASE_MAP m
+      ON COALESCE(m.IS_ACTIVE, TRUE)
+     AND (CASE UPPER(m.MATCH_FIELD)
+            WHEN 'QUERY_TAG'      THEN k.QUERY_TAG
+            WHEN 'OBJECT_NAME'    THEN k.OBJECT_NAME
+            WHEN 'ROLE_NAME'      THEN k.ROLE_NAME
+            WHEN 'USER_NAME'      THEN k.USER_NAME
+            WHEN 'DEPARTMENT'     THEN k.DEPARTMENT
+            WHEN 'AI_PRODUCT'     THEN k.AI_PRODUCT
+            WHEN 'FUNCTION_NAME'  THEN k.FUNCTION_NAME
+            WHEN 'MODEL_NAME'     THEN k.MODEL_NAME
+            WHEN 'WAREHOUSE_NAME' THEN k.WAREHOUSE_NAME
+          END) ILIKE m.PATTERN
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY k.UC_KEY ORDER BY m.PRIORITY, m.USE_CASE) = 1
 )
-SELECT k.UC_KEY, m.USE_CASE, m.BUSINESS_UNIT, m.OWNER, m.PRIORITY, m.MATCH_FIELD, m.PATTERN
-FROM k
-JOIN AI_USE_CASE_MAP m
-  ON COALESCE(m.IS_ACTIVE, TRUE)
- AND (CASE UPPER(m.MATCH_FIELD)
-        WHEN 'QUERY_TAG'      THEN k.QUERY_TAG
-        WHEN 'OBJECT_NAME'    THEN k.OBJECT_NAME
-        WHEN 'ROLE_NAME'      THEN k.ROLE_NAME
-        WHEN 'USER_NAME'      THEN k.USER_NAME
-        WHEN 'DEPARTMENT'     THEN k.DEPARTMENT
-        WHEN 'AI_PRODUCT'     THEN k.AI_PRODUCT
-        WHEN 'FUNCTION_NAME'  THEN k.FUNCTION_NAME
-        WHEN 'MODEL_NAME'     THEN k.MODEL_NAME
-        WHEN 'WAREHOUSE_NAME' THEN k.WAREHOUSE_NAME
-      END) ILIKE m.PATTERN
-QUALIFY ROW_NUMBER() OVER (PARTITION BY k.UC_KEY ORDER BY m.PRIORITY, m.USE_CASE) = 1;
-""")
-
-emit("""CREATE OR REPLACE VIEW VW_AI_USAGE_FACT
-  COMMENT = 'THE AI spend fact: every AI usage row, enriched. Total with SUM(AI_SPEND_CREDITS)'
-AS
 SELECT
     e.*,
     COALESCE(
@@ -347,10 +346,27 @@ SELECT
     IFF(e.INCLUDE_IN_TOTAL AND e.COST_CLASS IN ('AI_SERVICE', 'AI_COMPUTE'), e.CREDITS, 0)  AS AI_SPEND_CREDITS,
     IFF(e.INCLUDE_IN_TOTAL AND e.COST_CLASS IN ('AI_SERVICE', 'AI_COMPUTE'), e.COST_USD, 0) AS AI_SPEND_USD,
     IFF(e.INCLUDE_IN_TOTAL AND e.COST_CLASS = 'ML_COMPUTE', e.CREDITS, 0)                    AS ML_COMPUTE_CREDITS,
-    IFF(e.INCLUDE_IN_TOTAL OR e.COST_CLASS = 'USAGE_ONLY', e.TOTAL_TOKENS, 0)                AS COUNTED_TOKENS
-FROM VW_AI__USAGE_ENRICHED e
-LEFT JOIN VW_AI__USE_CASE_MATCH uc
-       ON uc.UC_KEY = e.UC_KEY;
+    IFF(e.INCLUDE_IN_TOTAL OR e.COST_CLASS = 'USAGE_ONLY', e.TOTAL_TOKENS, 0)                AS COUNTED_TOKENS{extra}
+FROM {src} e
+LEFT JOIN uc
+       ON uc.UC_KEY = e.UC_KEY"""
+
+
+emit("""DROP VIEW IF EXISTS VW_AI__USE_CASE_MATCH;  -- folded into the fact query below
+
+CREATE OR REPLACE VIEW VW_AI_USAGE_FACT_LIVE
+  COMMENT = 'The AI fact computed live from ACCOUNT_USAGE. Slow: read only by REFRESH_AI_SPEND, never by dashboards'
+AS
+""" + fact_select("VW_AI__USAGE_ENRICHED") + """;
+
+-- The materialized fact. Kept forever, so history survives ACCOUNT_USAGE's 365-day retention.
+CREATE TABLE IF NOT EXISTS AI_USAGE_FACT_HISTORY AS
+SELECT *, CURRENT_TIMESTAMP() AS LOADED_AT FROM VW_AI_USAGE_FACT_LIVE WHERE 1 = 0;
+
+CREATE OR REPLACE VIEW VW_AI_USAGE_FACT
+  COMMENT = 'THE AI spend fact (materialized, refreshed by REFRESH_AI_SPEND). Total with SUM(AI_SPEND_CREDITS)'
+AS
+SELECT * EXCLUDE (LOADED_AT) FROM AI_USAGE_FACT_HISTORY;
 """)
 
 # ---------------------------------------------------------------------------
@@ -437,6 +453,49 @@ FROM VW_AI_USAGE_FACT f,
      LATERAL FLATTEN(INPUT => f.TOKENS_GRANULAR, OUTER => TRUE) t
 WHERE f.GRANULAR_FORMAT = 'GATEWAY_BY_MODEL';
 """)
+
+TCO_BODY = """WITH ai AS (
+    SELECT
+        QUERY_ID,
+        MIN(USAGE_TIME)                                          AS FIRST_SEEN,
+        ANY_VALUE(USER_NAME)                                     AS USER_NAME,
+        ANY_VALUE(DEPARTMENT)                                    AS DEPARTMENT,
+        ANY_VALUE(USE_CASE)                                      AS USE_CASE,
+        ARRAY_AGG(DISTINCT FUNCTION_NAME)                        AS FUNCTIONS,
+        ARRAY_AGG(DISTINCT MODEL_NAME)                           AS MODELS,
+        SUM(IFF(COST_CLASS = 'AI_SERVICE', AI_SPEND_CREDITS, 0)) AS AI_CREDITS,
+        SUM(IFF(COST_CLASS = 'AI_COMPUTE', AI_SPEND_CREDITS, 0)) AS WAREHOUSE_CREDITS,
+        SUM(IFF(COST_CLASS = 'AI_SERVICE', TOTAL_TOKENS, 0))     AS TOKENS,
+        SUM(IFF(COST_CLASS = 'AI_SERVICE', PAGES, 0))            AS PAGES,
+        MAX(USD_PER_CREDIT)                                      AS USD_PER_CREDIT
+    FROM VW_AI_USAGE_FACT
+    WHERE QUERY_ID IS NOT NULL AND IS_AI_SPEND AND {ai_where}
+    GROUP BY QUERY_ID
+),
+qh AS (
+    SELECT QUERY_ID, WAREHOUSE_NAME, WAREHOUSE_SIZE, DATABASE_NAME, SCHEMA_NAME, ROLE_NAME, QUERY_TYPE,
+           EXECUTION_STATUS, TOTAL_ELAPSED_TIME, ROWS_PRODUCED, QUERY_TAG, LEFT(QUERY_TEXT, 500) AS QUERY_TEXT_PREVIEW
+    FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+    WHERE {qh_where}
+      AND QUERY_ID IN (SELECT QUERY_ID FROM ai)
+)
+SELECT
+    ai.*,
+    ai.AI_CREDITS + ai.WAREHOUSE_CREDITS                              AS TOTAL_CREDITS,
+    (ai.AI_CREDITS + ai.WAREHOUSE_CREDITS) * ai.USD_PER_CREDIT        AS TOTAL_USD,
+    ROUND(ai.WAREHOUSE_CREDITS / NULLIF(ai.AI_CREDITS + ai.WAREHOUSE_CREDITS, 0), 4) AS WAREHOUSE_SHARE,
+    qh.WAREHOUSE_NAME, qh.WAREHOUSE_SIZE, qh.DATABASE_NAME, qh.SCHEMA_NAME, qh.ROLE_NAME, qh.QUERY_TYPE,
+    qh.EXECUTION_STATUS, ROUND(qh.TOTAL_ELAPSED_TIME / 1000, 1)       AS ELAPSED_SECONDS,
+    qh.ROWS_PRODUCED,
+    ROUND(ai.AI_CREDITS / NULLIF(qh.ROWS_PRODUCED, 0) * 1000, 6)      AS AI_CREDITS_PER_1K_ROWS,
+    qh.QUERY_TAG, qh.QUERY_TEXT_PREVIEW
+FROM ai
+LEFT JOIN qh ON qh.QUERY_ID = ai.QUERY_ID"""
+
+
+def tco_select(ai_where="TRUE", qh_where="START_TIME >= (SELECT DATEADD(day, -1, MIN(FIRST_SEEN)) FROM ai)"):
+    return TCO_BODY.replace("{ai_where}", ai_where).replace("{qh_where}", qh_where)
+
 
 # ---------------------------------------------------------------------------
 section("LAYER 4 - ANALYSIS VIEWS", """
@@ -670,7 +729,7 @@ SELECT
 FROM c
 GROUP BY GROUPING SETS ((MONTH, SURFACE), (MONTH));
 
-CREATE OR REPLACE VIEW VW_AI_CORTEX_CODE_USERS
+CREATE OR REPLACE VIEW VW_AI__CORTEX_CODE_USERS_CALC
   COMMENT = 'Cortex Code per user: first/last use, active days, surfaces, spend last 30 days and total'
 AS
 SELECT
@@ -749,47 +808,13 @@ FROM VW_AI_USAGE_FACT
 WHERE SERVICE_TYPE = 'AI_FUNCTIONS' AND COST_CLASS = 'AI_SERVICE' AND INCLUDE_IN_TOTAL
 GROUP BY 1, 2, 3, 4;
 
-CREATE OR REPLACE VIEW VW_AI_QUERY_TCO
+""")
+emit("""CREATE OR REPLACE VIEW VW_AI__QUERY_TCO_CALC
   COMMENT = 'Per AI SQL query: AI credits + warehouse credits + query context. Filter on FIRST_SEEN.'
 AS
-WITH ai AS (
-    SELECT
-        QUERY_ID,
-        MIN(USAGE_TIME)                                          AS FIRST_SEEN,
-        ANY_VALUE(USER_NAME)                                     AS USER_NAME,
-        ANY_VALUE(DEPARTMENT)                                    AS DEPARTMENT,
-        ANY_VALUE(USE_CASE)                                      AS USE_CASE,
-        ARRAY_AGG(DISTINCT FUNCTION_NAME)                        AS FUNCTIONS,
-        ARRAY_AGG(DISTINCT MODEL_NAME)                           AS MODELS,
-        SUM(IFF(COST_CLASS = 'AI_SERVICE', AI_SPEND_CREDITS, 0)) AS AI_CREDITS,
-        SUM(IFF(COST_CLASS = 'AI_COMPUTE', AI_SPEND_CREDITS, 0)) AS WAREHOUSE_CREDITS,
-        SUM(IFF(COST_CLASS = 'AI_SERVICE', TOTAL_TOKENS, 0))     AS TOKENS,
-        SUM(IFF(COST_CLASS = 'AI_SERVICE', PAGES, 0))            AS PAGES,
-        MAX(USD_PER_CREDIT)                                      AS USD_PER_CREDIT
-    FROM VW_AI_USAGE_FACT
-    WHERE QUERY_ID IS NOT NULL AND IS_AI_SPEND
-    GROUP BY QUERY_ID
-),
-qh AS (
-    SELECT QUERY_ID, WAREHOUSE_NAME, WAREHOUSE_SIZE, DATABASE_NAME, SCHEMA_NAME, ROLE_NAME, QUERY_TYPE,
-           EXECUTION_STATUS, TOTAL_ELAPSED_TIME, ROWS_PRODUCED, QUERY_TAG, LEFT(QUERY_TEXT, 500) AS QUERY_TEXT_PREVIEW
-    FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
-    WHERE START_TIME >= (SELECT DATEADD(day, -1, MIN(FIRST_SEEN)) FROM ai)
-      AND QUERY_ID IN (SELECT QUERY_ID FROM ai)
-)
-SELECT
-    ai.*,
-    ai.AI_CREDITS + ai.WAREHOUSE_CREDITS                              AS TOTAL_CREDITS,
-    (ai.AI_CREDITS + ai.WAREHOUSE_CREDITS) * ai.USD_PER_CREDIT        AS TOTAL_USD,
-    ROUND(ai.WAREHOUSE_CREDITS / NULLIF(ai.AI_CREDITS + ai.WAREHOUSE_CREDITS, 0), 4) AS WAREHOUSE_SHARE,
-    qh.WAREHOUSE_NAME, qh.WAREHOUSE_SIZE, qh.DATABASE_NAME, qh.SCHEMA_NAME, qh.ROLE_NAME, qh.QUERY_TYPE,
-    qh.EXECUTION_STATUS, ROUND(qh.TOTAL_ELAPSED_TIME / 1000, 1)       AS ELAPSED_SECONDS,
-    qh.ROWS_PRODUCED,
-    ROUND(ai.AI_CREDITS / NULLIF(qh.ROWS_PRODUCED, 0) * 1000, 6)      AS AI_CREDITS_PER_1K_ROWS,
-    qh.QUERY_TAG, qh.QUERY_TEXT_PREVIEW
-FROM ai
-LEFT JOIN qh ON qh.QUERY_ID = ai.QUERY_ID;
-
+""" + tco_select() + """;
+""")
+emit("""
 CREATE OR REPLACE VIEW VW_AI_TOP_SPEND_ITEMS_30D
   COMMENT = 'Top 500 most expensive AI items in the last 30 days (query, agent thread, or object-day)'
 AS
@@ -818,7 +843,7 @@ FROM items
 GROUP BY ITEM_TYPE, ITEM_ID
 QUALIFY ROW_NUMBER() OVER (ORDER BY SUM(AI_SPEND_CREDITS) DESC) <= 500;
 
-CREATE OR REPLACE VIEW VW_AI_DAILY_ANOMALIES
+CREATE OR REPLACE VIEW VW_AI__DAILY_ANOMALIES_CALC
   COMMENT = 'Daily AI credits per product vs the previous 28 days (zero-filled): z-score, spike and new-spend flags'
 AS
 WITH cfg AS (
@@ -867,7 +892,7 @@ FROM stats
 CROSS JOIN cfg
 WHERE stats.USAGE_DATE < CURRENT_DATE();
 
-CREATE OR REPLACE VIEW VW_AI_NEW_AND_RISING_USERS
+CREATE OR REPLACE VIEW VW_AI__NEW_AND_RISING_USERS_CALC
   COMMENT = 'Users whose AI spend started in the last 14 days or grew vs their prior 4-week average'
 AS
 WITH u AS (
@@ -890,7 +915,7 @@ SELECT
 FROM u
 WHERE CREDITS_LAST_7D > 0;
 
-CREATE OR REPLACE VIEW VW_AI_MTD_FORECAST
+CREATE OR REPLACE VIEW VW_AI__MTD_FORECAST_CALC
   COMMENT = 'Month-to-date AI spend per product and in total, run-rate projection, last month comparison'
 AS
 WITH p AS (
@@ -980,7 +1005,7 @@ GROUP BY 1, 2, 3, 4, 5, 6;
 # ---------------------------------------------------------------------------
 section("LAYER 4b - APP-FACING VIEWS (read by the Cost Intelligence Streamlit app)", """
 Small daily cubes so the dashboard can filter any period without scanning the fact.""")
-emit("""CREATE OR REPLACE VIEW VW_AI_APP_DAILY
+emit("""CREATE OR REPLACE VIEW VW_AI__APP_DAILY_CALC
   COMMENT = 'Dashboard cube: AI spend per day x product x class x user x use case x object x model'
 AS
 SELECT
@@ -1010,7 +1035,7 @@ FROM VW_AI_USAGE_FACT
 WHERE IS_AI_SPEND OR COST_CLASS IN ('ML_COMPUTE', 'USAGE_ONLY')
 GROUP BY ALL;
 
-CREATE OR REPLACE VIEW VW_AI_APP_MODEL_DAILY
+CREATE OR REPLACE VIEW VW_AI__APP_MODEL_DAILY_CALC
   COMMENT = 'Dashboard cube: tokens and credits per day x product x model'
 AS
 SELECT
@@ -1028,19 +1053,6 @@ SELECT
 FROM VW_AI_MODEL_TOKENS
 WHERE INCLUDE_IN_TOTAL OR COST_CLASS = 'USAGE_ONLY'
 GROUP BY ALL;
-
-CREATE OR REPLACE VIEW VW_AI_APP_TOP_QUERIES
-  COMMENT = 'Dashboard: the 25 most expensive AI SQL queries per day, AI plus warehouse credits'
-AS
-SELECT
-    TO_DATE(CONVERT_TIMEZONE('UTC', FIRST_SEEN))       AS USAGE_DATE,
-    QUERY_ID, FIRST_SEEN, USER_NAME, DEPARTMENT, USE_CASE,
-    ARRAY_TO_STRING(FUNCTIONS, ', ')                   AS FUNCTIONS,
-    ARRAY_TO_STRING(MODELS, ', ')                      AS MODELS,
-    AI_CREDITS, WAREHOUSE_CREDITS, TOTAL_CREDITS, TOKENS, PAGES,
-    WAREHOUSE_NAME, WAREHOUSE_SIZE, ELAPSED_SECONDS, ROWS_PRODUCED, EXECUTION_STATUS, QUERY_TEXT_PREVIEW
-FROM VW_AI_QUERY_TCO
-QUALIFY ROW_NUMBER() OVER (PARTITION BY TO_DATE(CONVERT_TIMEZONE('UTC', FIRST_SEEN)) ORDER BY TOTAL_CREDITS DESC) <= 25;
 """)
 
 # ---------------------------------------------------------------------------
@@ -1058,7 +1070,7 @@ WHERE SERVICE_TYPE ILIKE ANY ('AI_%', '%CORTEX%', 'SNOWFLAKE_INTELLIGENCE%', 'SN
                               'SNOWFLAKE_COCO%', '%COPILOT%', 'DOCUMENT_AI%')
 GROUP BY 1, 2;
 
-CREATE OR REPLACE VIEW VW_AI_RECONCILIATION_DAILY
+CREATE OR REPLACE VIEW VW_AI__RECONCILIATION_DAILY_CALC
   COMMENT = 'Metered AI credits vs attributed AI_SERVICE credits vs USER_AI_USAGE_HISTORY, per UTC day'
 AS
 WITH m AS (
@@ -1136,7 +1148,7 @@ FROM k
 LEFT JOIN f ON f.MONTH = k.MONTH AND f.SERVICE_GROUP = k.SERVICE_GROUP
 LEFT JOIN u ON u.MONTH = k.MONTH AND u.SERVICE_GROUP = k.SERVICE_GROUP;
 
-CREATE OR REPLACE VIEW VW_AI_SOURCE_STATUS
+CREATE OR REPLACE VIEW VW_AI__SOURCE_STATUS_CALC
   COMMENT = 'Per source view: LIVE / PLACEHOLDER at last deploy, rows, date range, credits, freshness'
 AS
 WITH log AS (
@@ -1147,7 +1159,7 @@ WITH log AS (
 s AS (
     SELECT SOURCE_VIEW, COUNT(*) AS ROW_COUNT, MIN(USAGE_TIME) AS FIRST_ROW, MAX(USAGE_TIME) AS LAST_ROW,
            SUM(CREDITS) AS CREDITS, SUM(IFF(INCLUDE_IN_TOTAL, CREDITS, 0)) AS COUNTED_CREDITS
-    FROM VW_AI_USAGE_ALL
+    FROM VW_AI_USAGE_FACT
     GROUP BY SOURCE_VIEW
 )
 SELECT
@@ -1200,39 +1212,147 @@ LEFT JOIN tops ON tops.MONTH = tot.MONTH;
 """)
 
 # ---------------------------------------------------------------------------
-section("LAYER 6 (OPTIONAL) - KEEP HISTORY BEYOND 365 DAYS", """
-ACCOUNT_USAGE drops rows after 365 days. This table keeps a copy of the fact.
-The procedure re-loads the last 10 days each run (late-arriving rows) and keeps everything older.
-The task is created SUSPENDED: run  ALTER TASK REFRESH_AI_USAGE_HISTORY RESUME;  to start it.""")
-emit(f"""CREATE TABLE IF NOT EXISTS AI_USAGE_FACT_HISTORY AS
-SELECT *, CURRENT_TIMESTAMP() AS LOADED_AT FROM VW_AI_USAGE_FACT WHERE 1 = 0;
-
-CREATE OR REPLACE PROCEDURE REFRESH_AI_USAGE_HISTORY(DAYS_BACK NUMBER DEFAULT 10)
+SNAP_TABLES = [  # (public view, calc view, refresh mode)
+    ("APP_DAILY", "window"), ("APP_MODEL_DAILY", "window"), ("QUERY_TCO", "tco"),
+    ("DAILY_ANOMALIES", "full"), ("NEW_AND_RISING_USERS", "full"), ("MTD_FORECAST", "full"),
+    ("CORTEX_CODE_USERS", "full"), ("RECONCILIATION_DAILY", "full"), ("SOURCE_STATUS", "full"),
+]
+section("LAYER 6 - FAST PATH: MATERIALIZED TABLES + REFRESH TASK (what dashboards read)", """
+Views over ACCOUNT_USAGE are recomputed on every read, so a dashboard reading them directly waits
+minutes per chart. Instead REFRESH_AI_SPEND() computes everything once and stores it in tables:
+  AI_USAGE_FACT_HISTORY   the fact (last DAYS_BACK days re-loaded each run, older rows kept forever)
+  AI_SNAP_*               small, pre-aggregated tables behind every view the app reads
+The task runs it every 3 hours for the last 3 days. The first load (below) covers the full year.
+Every VW_AI_* view keeps its name and columns, so nothing that reads them has to change.""")
+emit("""CREATE TABLE IF NOT EXISTS AI_REFRESH_LOG (
+    STARTED_AT  TIMESTAMP_LTZ,
+    FINISHED_AT TIMESTAMP_LTZ,
+    STATUS      VARCHAR,
+    DAYS_BACK   NUMBER,
+    FACT_ROWS   NUMBER,
+    MESSAGE     VARCHAR
+);
+""")
+for x, mode in SNAP_TABLES:
+    emit(f"CREATE OR REPLACE TABLE AI_SNAP_{x} AS SELECT * FROM VW_AI__{x}_CALC WHERE 1 = 0;")
+emit()
+_purpose = {
+    "APP_DAILY": "Dashboard cube: AI spend per day x product x class x user x use case x object x model",
+    "APP_MODEL_DAILY": "Dashboard cube: tokens and credits per day x product x model",
+    "QUERY_TCO": "Per AI SQL query: AI credits + warehouse credits + query context",
+    "DAILY_ANOMALIES": "Daily AI credits per product vs the previous 28 days: z-score, spike and new-spend flags",
+    "NEW_AND_RISING_USERS": "Users whose AI spend started in the last 14 days or grew vs their prior 4-week average",
+    "MTD_FORECAST": "Month-to-date AI spend per product and in total, run-rate projection, last month comparison",
+    "CORTEX_CODE_USERS": "Cortex Code per user: first/last use, active days, surfaces, spend last 30 days and total",
+    "RECONCILIATION_DAILY": "Metered AI credits vs attributed AI_SERVICE credits vs USER_AI_USAGE_HISTORY, per UTC day",
+    "SOURCE_STATUS": "Per source view: LIVE / PLACEHOLDER at last deploy, rows, date range, credits, freshness",
+}
+for x, mode in SNAP_TABLES:
+    emit(f"""CREATE OR REPLACE VIEW VW_AI_{x}
+  COMMENT = '{_purpose[x]} (materialized)'
+AS
+SELECT * FROM AI_SNAP_{x};
+""")
+emit(open("/tmp/top_q.sql").read().strip() + "\n")
+emit("""CREATE OR REPLACE VIEW VW_AI_REFRESH_LOG
+  COMMENT = 'Last 50 runs of REFRESH_AI_SPEND: when, how long, rows, errors'
+AS
+SELECT STARTED_AT, FINISHED_AT, ROUND(DATEDIFF(second, STARTED_AT, FINISHED_AT) / 60, 1) AS MINUTES,
+       STATUS, DAYS_BACK, FACT_ROWS, MESSAGE
+FROM AI_REFRESH_LOG
+QUALIFY ROW_NUMBER() OVER (ORDER BY STARTED_AT DESC) <= 50;
+""")
+snap_full = "\n".join(f"  INSERT OVERWRITE INTO AI_SNAP_{x} SELECT * FROM VW_AI__{x}_CALC;"
+                      for x, mode in SNAP_TABLES if mode == "full")
+fact_ins = fact_select("AI__ENRICHED_STAGE", ",\n    CURRENT_TIMESTAMP() AS LOADED_AT").replace("\n", "\n  ")
+tco_ins = tco_select("USAGE_DATE >= :tco_date", "START_TIME >= :qh_from").replace("\n", "\n  ")
+emit(f"""CREATE OR REPLACE PROCEDURE REFRESH_AI_SPEND(DAYS_BACK NUMBER DEFAULT 3, TCO_DAYS NUMBER DEFAULT 35)
 RETURNS STRING
 LANGUAGE SQL
 EXECUTE AS OWNER
 AS
 $$
 DECLARE
-  cutoff DATE DEFAULT DATEADD(day, -1 * DAYS_BACK, CURRENT_DATE());
-  n NUMBER DEFAULT 0;
+  today_utc   DATE DEFAULT CONVERT_TIMEZONE('UTC', CURRENT_TIMESTAMP())::DATE;
+  cutoff_date DATE;
+  tco_date    DATE;
+  scan_from   TIMESTAMP_LTZ;
+  qh_from     TIMESTAMP_LTZ;
+  started     TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP();
+  n_fact      NUMBER DEFAULT 0;
+  step        STRING DEFAULT 'start';
 BEGIN
+  cutoff_date := DATEADD(day, -1 * DAYS_BACK, today_utc);
+  tco_date    := DATEADD(day, -1 * LEAST(DAYS_BACK, TCO_DAYS), today_utc);
+  scan_from   := DATEADD(day, -1, cutoff_date::TIMESTAMP_LTZ);
+  qh_from     := DATEADD(day, -2, tco_date::TIMESTAMP_LTZ);
+
+  -- 1. Read ACCOUNT_USAGE once for the window (the only slow step)
+  step := 'stage';
+  CREATE OR REPLACE TRANSIENT TABLE AI__ENRICHED_STAGE AS SELECT * FROM VW_AI__USAGE_ENRICHED WHERE 1 = 0;
+  INSERT INTO AI__ENRICHED_STAGE
+    SELECT * FROM VW_AI__USAGE_ENRICHED WHERE USAGE_TIME >= :scan_from AND USAGE_DATE >= :cutoff_date;
+
+  -- 2. Replace the window in the fact and in the daily cubes
+  step := 'fact';
   BEGIN TRANSACTION;
-  DELETE FROM AI_USAGE_FACT_HISTORY WHERE USAGE_DATE >= :cutoff;
-  INSERT INTO AI_USAGE_FACT_HISTORY SELECT *, CURRENT_TIMESTAMP() FROM VW_AI_USAGE_FACT WHERE USAGE_DATE >= :cutoff;
-  n := SQLROWCOUNT;
+  DELETE FROM AI_USAGE_FACT_HISTORY WHERE USAGE_DATE >= :cutoff_date;
+  INSERT INTO AI_USAGE_FACT_HISTORY
+  {fact_ins};
+  n_fact := SQLROWCOUNT;
+  DELETE FROM AI_SNAP_APP_DAILY WHERE USAGE_DATE >= :cutoff_date;
+  INSERT INTO AI_SNAP_APP_DAILY SELECT * FROM VW_AI__APP_DAILY_CALC WHERE USAGE_DATE >= :cutoff_date;
+  DELETE FROM AI_SNAP_APP_MODEL_DAILY WHERE USAGE_DATE >= :cutoff_date;
+  INSERT INTO AI_SNAP_APP_MODEL_DAILY SELECT * FROM VW_AI__APP_MODEL_DAILY_CALC WHERE USAGE_DATE >= :cutoff_date;
   COMMIT;
-  RETURN 'Reloaded ' || n || ' rows from ' || cutoff;
+
+  -- 3. Per-query cost: QUERY_HISTORY is read only for the TCO window
+  step := 'query cost';
+  CREATE OR REPLACE TRANSIENT TABLE AI__TCO_STAGE AS SELECT * FROM VW_AI__QUERY_TCO_CALC WHERE 1 = 0;
+  INSERT INTO AI__TCO_STAGE
+  {tco_ins};
+  BEGIN TRANSACTION;
+  DELETE FROM AI_SNAP_QUERY_TCO
+   WHERE QUERY_ID IN (SELECT QUERY_ID FROM AI__TCO_STAGE)
+      OR TO_DATE(CONVERT_TIMEZONE('UTC', FIRST_SEEN)) >= :tco_date;
+  INSERT INTO AI_SNAP_QUERY_TCO SELECT * FROM AI__TCO_STAGE;
+  COMMIT;
+
+  -- 4. Small snapshots, rebuilt from the fact table in seconds
+  step := 'snapshots';
+{snap_full}
+
+  DROP TABLE IF EXISTS AI__ENRICHED_STAGE;
+  DROP TABLE IF EXISTS AI__TCO_STAGE;
+  INSERT INTO AI_REFRESH_LOG (STARTED_AT, FINISHED_AT, STATUS, DAYS_BACK, FACT_ROWS, MESSAGE)
+    VALUES (:started, CURRENT_TIMESTAMP(), 'OK', :DAYS_BACK, :n_fact, NULL);
+  RETURN 'OK: ' || n_fact || ' fact rows reloaded from ' || cutoff_date;
+EXCEPTION WHEN OTHER THEN
+  LET msg STRING := step || ': ' || SQLERRM;
+  ROLLBACK;
+  INSERT INTO AI_REFRESH_LOG (STARTED_AT, FINISHED_AT, STATUS, DAYS_BACK, FACT_ROWS, MESSAGE)
+    VALUES (:started, CURRENT_TIMESTAMP(), 'FAILED', :DAYS_BACK, NULL, :msg);
+  RAISE;
 END;
 $$;
 
-CREATE OR REPLACE TASK REFRESH_AI_USAGE_HISTORY
+-- Replace the older history-only task from v2.1 if it was deployed
+DROP TASK IF EXISTS REFRESH_AI_USAGE_HISTORY;
+DROP PROCEDURE IF EXISTS REFRESH_AI_USAGE_HISTORY(NUMBER);
+
+CREATE OR REPLACE TASK REFRESH_AI_SPEND
   WAREHOUSE = {WAREHOUSE}
-  SCHEDULE = 'USING CRON 15 6 * * * UTC'
-  COMMENT = 'Daily copy of VW_AI_USAGE_FACT into AI_USAGE_FACT_HISTORY'
+  SCHEDULE = 'USING CRON 7 */3 * * * UTC'
+  USER_TASK_TIMEOUT_MS = 3600000
+  COMMENT = 'Every 3 hours: re-load the last 3 days of AI usage into the tables the dashboard reads'
 AS
-  CALL REFRESH_AI_USAGE_HISTORY(10);
--- First load of everything still in retention:  CALL REFRESH_AI_USAGE_HISTORY(366);
+  CALL REFRESH_AI_SPEND(3, 35);
+ALTER TASK REFRESH_AI_SPEND RESUME;
+
+-- FIRST LOAD: the full year once (query cost for the last 35 days). This is the one slow step,
+-- usually a few minutes; a SMALL or MEDIUM warehouse makes it faster. Re-run any time to rebuild.
+CALL REFRESH_AI_SPEND(366, 35);
+SELECT * FROM VW_AI_REFRESH_LOG;
 """)
 
 # ---------------------------------------------------------------------------
@@ -1248,6 +1368,7 @@ GRANT SELECT ON TABLE AI_USAGE_FACT_HISTORY TO ROLE FINOPS_VIEWER;
 
 # ---------------------------------------------------------------------------
 section("FIRST THINGS TO RUN AFTER DEPLOY", """
+SELECT * FROM VW_AI_REFRESH_LOG;                                             -- did the load work, how long
 SELECT * FROM VW_AI_SOURCE_STATUS ORDER BY STATUS, TARGET_VIEW;              -- what was found
 SELECT COUNT(*) FROM VW_AI_APP_DAILY;                                        -- the dashboard reads this
 SELECT * FROM VW_AI_RECONCILIATION_DAILY ORDER BY USAGE_DATE DESC LIMIT 30;  -- does it match the bill?

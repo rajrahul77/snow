@@ -31,7 +31,7 @@ n = 0
 for st in stmts:
     body = "\n".join(l for l in st.splitlines() if not l.strip().startswith("--")).strip()
     if not body or "$$BLOCK$$" in body: continue
-    if re.match(r"(USE|GRANT|CREATE ROLE|CREATE OR REPLACE TASK|CREATE OR REPLACE PROCEDURE|MERGE|CALL)", body, re.I):
+    if re.match(r"(USE|GRANT|CREATE ROLE|CREATE OR REPLACE TASK|CREATE OR REPLACE PROCEDURE|MERGE|CALL|ALTER TASK|DROP)", body, re.I):
         continue
     n += 1
     try:
@@ -40,3 +40,14 @@ for st in stmts:
         errors += 1
         print("PARSE FAIL:", body[:120].replace("\n"," "), "\n   ", str(e)[:400])
 print("plain statements parsed:", n, "errors:", errors)
+
+# 3) statements inside REFRESH_AI_SPEND, with bind variables replaced by literals
+import gen_ai_views as g  # noqa: E402  (re-generates the file; harmless)
+for name, sql in {"fact insert": g.fact_select("AI__ENRICHED_STAGE", ", CURRENT_TIMESTAMP() AS LOADED_AT"),
+                  "tco window": g.tco_select("USAGE_DATE >= :tco_date", "START_TIME >= :qh_from")}.items():
+    sql = sql.replace(":tco_date", "'2026-11-01'::DATE").replace(":qh_from", "'2026-10-30'::TIMESTAMP_LTZ")
+    try:
+        sqlglot.parse_one(sql, read="snowflake"); print("procedure stmt ok:", name)
+    except Exception as e:
+        errors += 1; print("PARSE FAIL", name, str(e)[:300])
+print("total errors:", errors)
