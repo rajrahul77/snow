@@ -12,6 +12,7 @@
 #   ends yesterday, so every date range has something to show.
 # =============================================================================
 import math
+import hashlib
 import re
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -21,7 +22,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 SCHEMA = "ECOMMERCE_DEV.COST_ANALYTICS"
 CACHE_TTL = 600            # seconds; shared by every viewer of the app
 FAILURE_TTL = 60           # a failed source is retried after this many seconds
@@ -33,45 +34,127 @@ st.set_page_config(page_title="Cost Intelligence", page_icon=":material/insights
                    layout="wide", initial_sidebar_state="auto")
 
 # -----------------------------------------------------------------------------
-# Design tokens. Selectors target stable data-testids only, never generated
-# class names or third-party widget internals, so upgrades do not break them.
+# Design tokens: one palette, one type scale, one set of chart rules for every page.
+# Categorical slots are the validated reference order (adjacent pairs clear CVD
+# Delta E 11.8 and normal-vision 20.5). A series keeps its colour wherever it appears.
+# CSS targets stable data-testids and st-key-* classes only, never generated names.
 # -----------------------------------------------------------------------------
-INK, MUTED, LINE, ACCENT = "#14202b", "#5f6b76", "#e3e8ed", "#1f6feb"
-GOOD, WARN, BAD = "#15803d", "#b45309", "#c2410c"
-CATEGORY_COLORS = {
-    "Compute": "#2f6fdf", "Cloud services": "#8fb5f5", "Serverless": "#14a38b",
-    "AI / Cortex": "#9b5de5", "Containers": "#f0a020", "Other": "#a3adb8",
-}
-SERIES_PALETTE = ["#2f6fdf", "#14a38b", "#9b5de5", "#f0a020", "#e4572e", "#4c6a85",
-                  "#d1478a", "#6aa84f", "#8fb5f5", "#b7791f", "#a3adb8"]
+SURFACE = "#ffffff"
+INK, INK2, INK3 = "#18212b", "#5c6773", "#8d97a1"          # primary, secondary, tertiary text
+MUTED = INK2
+GRID, BASELINE, LINE = "#eceff2", "#c9cfd5", "#e4e8ec"     # hairline grid, axis baseline, card border
+SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+SERIES_PALETTE = SERIES
+OTHER = "#c2c9d1"                                          # "Other" and de-emphasised marks
+ACCENT = SERIES[0]
+SEQ_BLUE = ["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0e3d7e"]
+# Status colours are reserved for meaning (never a series) and always ship with a label.
+STATUS = {"good": "#0aac23", "warning": "#fbb315", "serious": "#f18a59", "critical": "#dc3c3d"}
+GOOD, WARN, BAD = "#006c10", "#8a5a00", "#c4302f"          # the same states as text colours
+FONT = '"Source Sans", "Source Sans Pro", -apple-system, "Segoe UI", system-ui, sans-serif'
+
+# Fixed colour per known entity, in slot order (stacks draw in this order, so neighbours stay distinct).
+CATEGORY_COLORS = {"Compute": SERIES[0], "Serverless": SERIES[1], "AI / Cortex": SERIES[2],
+                   "Containers": SERIES[3], "Cloud services": SERIES[4], "Other": OTHER}
+AI_PRODUCT_COLORS = {"AI Functions": SERIES[0], "Cortex Code": SERIES[1], "Cortex Search": SERIES[2],
+                     "Cortex Agents": SERIES[3], "Snowflake Intelligence / CoWork": SERIES[4],
+                     "Document Processing": SERIES[5], "Cortex Analyst": SERIES[6], "AI Guardrails": SERIES[7],
+                     "Other": OTHER}
+COST_CLASS_COLORS = {"AI service credits": SERIES[0], "Warehouse compute for AI": SERIES[1]}
 KIND_STYLE = {  # recommendation kinds: label colour, background
-    "Savings": ("#15603a", "#e3f4ea"), "Performance": ("#1d4ed8", "#e6eefc"),
-    "Risk": ("#9a3412", "#fdeee5"), "Reliability": ("#6b21a8", "#f2e8fb"),
+    "Savings": ("#0b5d1e", "#e3f5e7"), "Performance": ("#1b57b0", "#e5eefb"),
+    "Risk": ("#a3261f", "#fde9e7"), "Reliability": ("#5b3cc4", "#efeafd"),
 }
+
+
+def entity_colors(names):
+    """Stable colour per open-ended entity (warehouse, user, database...): hashed to a slot,
+    so a warehouse keeps its colour when filters change the set. Max 8, then 'Other'."""
+    out, used = {}, set()
+    for n in sorted(set(map(str, names)), key=lambda x: (x == "Other", x)):
+        if n == "Other":
+            out[n] = OTHER
+            continue
+        h = int(hashlib.md5(n.encode()).hexdigest(), 16) % len(SERIES)
+        for k in range(len(SERIES)):
+            slot = (h + k) % len(SERIES)
+            if slot not in used:
+                used.add(slot)
+                out[n] = SERIES[slot]
+                break
+        else:
+            out[n] = OTHER
+    return out
+
 
 CSS = """
 <style>
-.block-container{padding-top:4rem;padding-bottom:3rem;max-width:1480px}
-[data-testid="stSidebarNav"] span{font-size:.92rem}
-[data-testid="stMetric"]{min-height:132px}
-[data-testid="stMetricValue"]{font-variant-numeric:tabular-nums;letter-spacing:-.02em}
-[data-testid="stMetricLabel"] p{font-weight:600}
-.ci-title{font-size:1.6rem;font-weight:700;letter-spacing:-.02em;margin:0;line-height:1.2}
-.ci-sub{color:#5f6b76;font-size:.9rem;margin:2px 0 0}
-.ci-h{font-size:1.02rem;font-weight:650;margin:.4rem 0 .2rem}
-.ci-note{color:#5f6b76;font-size:.82rem}
-.ci-badge{display:inline-block;padding:1px 8px;border-radius:999px;font-size:.72rem;font-weight:650;margin-right:6px;vertical-align:1px}
-.ci-rec-title{font-weight:650;font-size:.98rem;line-height:1.35}
-.ci-rec-why{color:#5f6b76;font-size:.86rem;line-height:1.45;margin-top:2px}
-.ci-impact{font-weight:700;font-size:1.05rem;font-variant-numeric:tabular-nums;text-align:right}
-.ci-impact small{display:block;font-weight:500;color:#5f6b76;font-size:.75rem}
-.ci-empty{border:1px dashed #c9d2da;border-radius:10px;padding:18px;color:#5f6b76;font-size:.9rem;background:rgba(127,127,127,.03)}
-.ci-empty b{color:inherit;display:block;margin-bottom:2px}
-.ci-mover{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid rgba(127,127,127,.15);font-size:.9rem}
+/* ---------- layout ---------- */
+.block-container{padding-top:3.2rem;padding-bottom:3rem;max-width:1480px}
+[data-testid="stHorizontalBlock"]{flex-wrap:wrap;row-gap:.9rem}
+[data-testid="stColumn"]{min-width:min(100%,120px)}
+/* KPI rows: never squeeze a tile below a readable width - 4 across, then 2x2, then 2-up on phones */
+[data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] > div > [data-testid="stElementContainer"] [data-testid="stMetric"]) > [data-testid="stColumn"]{min-width:min(100%,190px)}
+/* ---------- cards: every content block sits in one ---------- */
+[class*="st-key-ci-card"]{background:#fff;border:1px solid #e4e8ec !important;border-radius:14px !important;
+  box-shadow:0 1px 2px rgba(16,24,40,.04),0 1px 3px rgba(16,24,40,.03);padding:16px 18px 14px !important}
+[class*="st-key-ci-attn"]{background:#fffdf7;border:1px solid #f3e3bd !important;border-left:4px solid #f2a600 !important;
+  border-radius:12px !important;padding:10px 16px !important}
+[data-testid="stMetric"]{background:#fff;border-color:#e4e8ec !important;border-radius:14px !important;
+  box-shadow:0 1px 2px rgba(16,24,40,.04);min-height:128px;padding:14px 16px !important}
+[data-testid="stMetricLabel"] p{font-weight:600;color:#5c6773;font-size:.84rem}
+[data-testid="stMetricValue"]{letter-spacing:-.02em;font-weight:650}
+[data-testid="stMetricDelta"]{font-size:.8rem}
+/* ---------- type scale ---------- */
+.ci-title{font-size:1.55rem;font-weight:700;letter-spacing:-.02em;margin:0;line-height:1.2;color:#18212b}
+.ci-sub{color:#5c6773;font-size:.92rem;margin:3px 0 2px}
+.ci-h{font-size:1rem;font-weight:650;margin:0 0 1px;color:#18212b;letter-spacing:-.005em}
+.ci-cap{color:#5c6773;font-size:.82rem;margin:0 0 10px;line-height:1.4}
+.ci-note{color:#5c6773;font-size:.82rem}
+.ci-kicker{font-size:.72rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:#8d97a1;margin:18px 0 6px}
+/* ---------- small components ---------- */
+.ci-badge{display:inline-block;padding:1px 8px;border-radius:999px;font-size:.72rem;font-weight:650;margin-right:6px;vertical-align:1px;white-space:nowrap}
+.ci-rec-title{font-weight:650;font-size:.97rem;line-height:1.35;color:#18212b}
+.ci-rec-why{color:#5c6773;font-size:.86rem;line-height:1.45;margin-top:2px}
+.ci-impact{font-weight:700;font-size:1.05rem;text-align:right;color:#18212b}
+.ci-impact small{display:block;font-weight:500;color:#5c6773;font-size:.75rem}
+.ci-empty{border:1px dashed #cfd6dd;border-radius:12px;padding:18px;color:#5c6773;font-size:.9rem;background:#fafbfc}
+.ci-empty b{color:#18212b;display:block;margin-bottom:2px}
+.ci-mover{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid #eef1f4;font-size:.9rem}
+.ci-mover:last-child{border-bottom:0}
 .ci-mover span:last-child{font-variant-numeric:tabular-nums;white-space:nowrap}
-.ci-alert{padding:7px 0;border-bottom:1px solid rgba(127,127,127,.15);font-size:.9rem;line-height:1.5}
-.ci-up{color:#c2410c}.ci-down{color:#15803d}
-@media (max-width:640px){.ci-title{font-size:1.3rem}.block-container{padding-left:.8rem;padding-right:.8rem}}
+.ci-alert{padding:6px 0;font-size:.9rem;line-height:1.5}
+.ci-up{color:#c4302f}.ci-down{color:#006c10}
+.ci-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px;vertical-align:1px}
+/* ---------- chart tooltip ---------- */
+#vg-tooltip-element.vg-tooltip{font-family:"Source Sans",sans-serif;font-size:12.5px;border:1px solid #e4e8ec;border-radius:10px;
+  box-shadow:0 6px 20px rgba(16,24,40,.12);padding:8px 10px;color:#18212b;background:#fff}
+#vg-tooltip-element.vg-tooltip td.key{color:#5c6773;font-weight:500;padding-right:10px}
+#vg-tooltip-element.vg-tooltip td.value{font-weight:650;font-variant-numeric:tabular-nums}
+/* ---------- tables ---------- */
+[data-testid="stDataFrame"]{border-radius:10px}
+/* ---------- responsive ---------- */
+@media (max-width:1100px){.block-container{padding-left:1.4rem;padding-right:1.4rem}
+  [data-testid="stMetricValue"]{font-size:1.85rem}}
+@media (max-width:760px){
+  .block-container{padding-top:2.4rem;padding-left:.75rem;padding-right:.75rem}
+  .ci-title{font-size:1.3rem}.ci-sub{font-size:.86rem}
+  [data-testid="stButtonGroup"] > div:last-child{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;padding-bottom:2px}
+  [data-testid="stButtonGroup"] > div:last-child::-webkit-scrollbar{display:none}
+  [data-testid="stButtonGroup"] button{flex:0 0 auto}
+  [class*="st-key-ci-card"]{padding:12px 12px 10px !important;border-radius:12px !important}
+  [data-testid="stMetric"]{min-height:108px}
+  [data-testid="stMetricValue"]{font-size:1.6rem}
+  .ci-impact{text-align:left}
+}
+@media (max-width:640px){
+  /* side-by-side panels stack into one column; KPI tiles stay two-up */
+  [data-testid="stColumn"]{min-width:100%}
+  [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] > div > [data-testid="stElementContainer"] [data-testid="stMetric"]) > [data-testid="stColumn"]{min-width:calc(50% - .6rem)}
+  [data-testid="stMetricLabel"] *, [data-testid="stMetricDelta"] *{white-space:normal !important;overflow:visible !important;text-overflow:clip !important}
+  [data-testid="stMetric"]{padding:12px 12px !important}
+  [data-testid="stMetricValue"]{font-size:1.45rem}
+}
 </style>
 """
 (st.html if hasattr(st, "html") else lambda s: st.markdown(s, unsafe_allow_html=True))(CSS)
@@ -1253,8 +1336,14 @@ BU_OF = {"Product review sentiment": "Ecommerce", "Catalog enrichment": "Ecommer
 
 
 # =============================================================================
-# UI building blocks
+# UI building blocks. Every page is made of the same pieces, in the same order:
+#   title + filters  ->  KPI row (4 tiles)  ->  attention strip (optional)
+#   ->  section nav (optional)  ->  cards, each with a title, a caption and one chart or table.
 # =============================================================================
+from contextlib import contextmanager
+import json
+
+
 def md(target, text, **kwargs):
     """Markdown that never turns two dollar amounts into a maths formula."""
     kwargs.setdefault("unsafe_allow_html", True)
@@ -1262,9 +1351,57 @@ def md(target, text, **kwargs):
 
 
 def section(title, caption=None):
-    md(st, f"<div class='ci-h'>{title}</div>", unsafe_allow_html=True)
-    if caption:
-        st.caption(caption)
+    """Card heading: title plus one line saying what is measured and over which period."""
+    html = f"<div class='ci-h'>{title}</div>" + (f"<div class='ci-cap'>{caption}</div>" if caption else "<div style='height:8px'></div>")
+    md(st, html, unsafe_allow_html=True)
+
+
+def _seq(prefix):
+    n = st.session_state.get("_ui_seq", 0) + 1
+    st.session_state["_ui_seq"] = n
+    return f"{prefix}-{n}"
+
+
+def _container(key):
+    try:
+        return st.container(border=True, key=key)
+    except TypeError:  # Streamlit without container keys
+        return st.container(border=True)
+
+
+@contextmanager
+def card(title=None, caption=None):
+    """The one content block every page uses: a white card with a title and a caption."""
+    c = _container(_seq("ci-card"))
+    with c:
+        if title:
+            section(title, caption)
+        yield c
+
+
+def attention(items):
+    """'Needs attention' strip: a few one-line findings, each with a status badge."""
+    if not items:
+        return
+    with _container(_seq("ci-attn")):
+        md(st, "".join(f"<div class='ci-alert'>{b}{t}</div>" for b, t in items[:4]), unsafe_allow_html=True)
+
+
+def page_sections(key, sections, default=None):
+    """Section switcher used by every page with sub-views. Only the chosen section runs,
+    and switching re-runs just this part of the page (a fragment), not the whole app."""
+    names = list(sections)
+    base = st.session_state.get("_ui_seq", 0)
+
+    @st.fragment
+    def _body():
+        st.session_state["_ui_seq"] = base  # same card keys on a section switch as on a full run: no remount
+        pick = st.segmented_control("Section", names, key=key, default=default or names[0],
+                                    label_visibility="collapsed") or (default or names[0])
+        with st.container(key=f"sec-{key}-{names.index(pick)}"):  # a new identity per section: nothing is reused
+            sections[pick]()
+
+    _body()
 
 
 def empty(title, detail=""):
@@ -1301,6 +1438,17 @@ def badge(text, fg, bg):
     return f"<span class='ci-badge' style='color:{fg};background:{bg}'>{text}</span>"
 
 
+STATUS_BADGES = {  # label -> (text colour, background): status always travels with a word
+    "Spike": ("#a3261f", "#fde9e7"), "New spend": ("#8a5a00", "#fdf3dc"), "New user": ("#1b57b0", "#e5eefb"),
+    "Rising": ("#8a5a00", "#fdf3dc"), "Cost spike": ("#a3261f", "#fde9e7"), "Failing": ("#a3261f", "#fde9e7"),
+}
+
+
+def status_badge(label):
+    fg, bg = STATUS_BADGES.get(label, ("#334155", "#eef1f4"))
+    return badge(label, fg, bg)
+
+
 def safe_chart(fn):
     """A chart that fails to build degrades to a caption instead of breaking the page."""
     def wrapper(*args, **kwargs):
@@ -1312,6 +1460,52 @@ def safe_chart(fn):
     return wrapper
 
 
+_UNIT_KEYS = ("mark", "encoding", "params", "transform", "projection")
+
+
+def _inline_spec(chart):
+    """Vega-Lite dict with every dataset written inline, per view.
+
+    Streamlit ships named datasets separately and patches them into the live chart view on reruns;
+    when a section switch or a window resize races that patch, the chart can come up blank
+    ("Unrecognized data set"). Inline values have no patch path: a changed chart is simply redrawn."""
+    with alt.theme.enable("none"), alt.data_transformers.enable("default", max_rows=None):
+        spec = chart.to_dict()
+    ds = spec.pop("datasets", {})
+
+    def fill(node):
+        if isinstance(node, dict):
+            d = node.get("data")
+            if isinstance(d, dict) and d.get("name") in ds:
+                node["data"] = {"values": ds[d["name"]]}
+            for v in node.values():
+                fill(v)
+        elif isinstance(node, list):
+            for v in node:
+                fill(v)
+    fill(spec)
+    top = spec.pop("data", None)
+    if top is None:
+        return spec
+    if "mark" in spec:  # single view -> one-layer chart so the data sits on the view, not the top level
+        unit = {k: spec.pop(k) for k in _UNIT_KEYS if k in spec}
+        unit["data"] = top
+        spec["layer"] = [unit]
+        return spec
+    if "layer" in spec:
+        tf = spec.pop("transform", [])
+        for child in spec["layer"]:
+            if "data" not in child:
+                child["data"] = top
+                if tf:
+                    child["transform"] = tf + child.get("transform", [])
+            elif tf:
+                child["transform"] = tf + child.get("transform", [])
+        return spec
+    spec["data"] = top  # other shapes are not used here; keep them as they are
+    return spec
+
+
 def show(chart):
     if chart is None:
         return
@@ -1319,13 +1513,22 @@ def show(chart):
         st.caption(f"Chart unavailable ({type(chart).__name__}: {str(chart)[:120]}).")
         return
     try:
-        st.altair_chart(chart, use_container_width=True, theme=None)
+        spec = _inline_spec(chart)
+        key = "ch-" + hashlib.md5(json.dumps(spec, sort_keys=True, default=str).encode()).hexdigest()[:16]
+        serial = st.session_state["_chart_serial"] = st.session_state.get("_chart_serial", 0) + 1
+        try:
+            st.vega_lite_chart(spec, use_container_width=True, theme=None, key=f"{key}-{serial}")
+        except TypeError:
+            st.vega_lite_chart(spec, use_container_width=True, theme=None)
     except Exception as exc:  # never let one chart take down a page
         st.caption(f"Chart unavailable ({type(exc).__name__}).")
 
 
 def table(df, column_config=None, height="auto", key=None, select=False, column_order=None):
     kwargs = dict(hide_index=True, column_config=column_config or {}, column_order=column_order)
+    obj = [c for c in df.columns if df[c].dtype == object]
+    if obj:  # empty text cells read as a dash, never "None"
+        df = df.assign(**{c: df[c].where(df[c].notna() & df[c].astype(str).ne(""), "—") for c in obj})
     if height != "auto":
         kwargs["height"] = height
     if select:
@@ -1336,25 +1539,67 @@ def table(df, column_config=None, height="auto", key=None, select=False, column_
         return st.dataframe(df, use_container_width=True, **kwargs)
 
 
+def money_cfg(f, label=None, digits=2):
+    """Number column formatted like every other amount in the app."""
+    return st.column_config.NumberColumn(label, format=(f"$%.{digits}f" if f.usd else f"%.{digits}f cr"))
+
+
+def share_cfg(label="Share"):
+    return st.column_config.ProgressColumn(label, format="%.0f%%", min_value=0, max_value=100, width=80)
+
+
+# -----------------------------------------------------------------------------
+# Charts. One look everywhere: hairline solid grid, recessive axes, thin marks with
+# rounded data ends, 1.5px surface gaps between touching fills, legends under the
+# plot (none for a single series), hover on every mark, a crosshair on every line.
+# -----------------------------------------------------------------------------
+def _num_expr(prefix="", suffix=""):
+    """Axis labels: 1,250 / 12.5K / 3.2M, the same style on every chart."""
+    v = "datum.value"
+    body = (f"abs({v}) >= 1e6 ? format({v} / 1e6, ',.3~g') + 'M' : abs({v}) >= 1e4 ? format({v} / 1e3, ',.3~g') + 'K' "
+            f": format({v}, ',.4~g')")
+    return f"'{prefix}' + ({body}) + '{suffix}'" if prefix or suffix else body
+
+
+def _unit(y_title):
+    """Prefix/suffix for value labels, from the axis title the page already passes."""
+    t = (y_title or "").lower()
+    if t.startswith("usd"):
+        return "$", ""
+    return "", ""
+
+
+def _fmt(v, prefix="", suffix=""):
+    try:
+        return f"{prefix}{_compact(float(v))}{suffix}"
+    except (TypeError, ValueError):
+        return ""
+
+
 def LEGEND(**kw):
-    """Legends always sit under the chart, so the plot keeps the full width."""
-    return alt.Legend(**{"orient": "bottom", "title": None, "labelColor": MUTED, "symbolType": "square",
-                         "labelLimit": 200, "columns": 6, **kw})
+    """Legends sit under the plot so it keeps the full width."""
+    return alt.Legend(**{"orient": "bottom", "title": None, "labelColor": INK2, "symbolType": "circle",
+                         "symbolSize": 90, "labelLimit": 220, "columns": 4, **kw})
 
 
-def _axis(title=None, fmt=None, grid=True):
-    return alt.Axis(title=title, format=fmt, grid=grid, labelColor=MUTED, titleColor=MUTED,
-                    domain=False, ticks=False, labelPadding=6, gridColor="#edf0f3")
-
-
-def _base(df, height):
-    return alt.Chart(df).properties(height=height)
+def _axis(title=None, fmt=None, grid=True, prefix=""):
+    kw = dict(title=title, grid=grid, labelColor=INK2, titleColor=INK2, domain=False, ticks=False, labelPadding=6,
+              gridColor=GRID, tickCount=5)
+    if fmt == "~s" or fmt is None:
+        kw["labelExpr"] = _num_expr(prefix)
+    else:
+        kw["format"] = fmt
+    return alt.Axis(**kw)
 
 
 def _style(chart):
-    return (chart.configure_view(stroke=None)
-            .configure_legend(orient="bottom", title=None, labelColor=MUTED, symbolType="square", labelLimit=220)
-            .configure(font="sans-serif"))
+    return (chart.configure(font=FONT, padding={"left": 0, "right": 6, "top": 6, "bottom": 0})
+            .configure_view(stroke=None)
+            .configure_axis(labelColor=INK2, titleColor=INK2, labelFontSize=11, titleFontSize=11, titleFontWeight=500,
+                            gridColor=GRID, gridWidth=1, domain=False, ticks=False, labelPadding=6, titlePadding=8)
+            .configure_axisX(domain=True, domainColor=BASELINE, domainWidth=1)
+            .configure_legend(orient="bottom", title=None, labelColor=INK2, labelFontSize=11.5, symbolSize=90,
+                              symbolStrokeWidth=0, columnPadding=16, rowPadding=6, labelLimit=240, offset=12))
 
 
 def grain_for(days):
@@ -1378,83 +1623,214 @@ def time_format(grain):
     return {"Day": "%d %b", "Week": "%d %b", "Month": "%b %Y"}.get(grain, "%d %b")
 
 
+def _series_setup(data, color, y, colors=None, order=None, max_series=8):
+    """Fold the tail into 'Other', give every series its fixed colour, and order the stack by slot
+    (so neighbours are always a validated pair). Returns data, domain, colour range."""
+    data = data.copy()
+    data[color] = data[color].fillna("(none)").astype(str)
+    totals = data.groupby(color)[y].sum().sort_values(ascending=False)
+    named = [k for k in totals.index if k != "Other"]
+    if len(named) > max_series:
+        keep = set(named[:max_series - 1])
+        data[color] = data[color].where(data[color].isin(keep), "Other")
+        totals = data.groupby(color)[y].sum()
+    present = list(totals.index)
+    cmap = {}
+    if colors:
+        cmap = {k: colors[k] for k in present if k in colors}
+    rest = [k for k in present if k not in cmap]
+    if rest:
+        free = [c for c in SERIES if c not in cmap.values()]
+        auto = entity_colors(rest)
+        for k in rest:
+            c = auto[k] if auto[k] not in cmap.values() else (free.pop(0) if free else OTHER)
+            if c in free:
+                free.remove(c)
+            cmap[k] = c
+    if order:
+        domain = [k for k in order if k in cmap] + [k for k in present if k not in order]
+    else:
+        slot = lambda k: SERIES.index(cmap[k]) if cmap[k] in SERIES else 99
+        domain = sorted(present, key=lambda k: (k == "Other", slot(k), k))
+    return data, domain, [cmap[k] for k in domain]
+
+
 @safe_chart
 def chart_stacked(df, x, y, color, grain="Day", colors=None, order=None, height=300, kind="bar",
                   prev=None, y_title="Credits", value_fmt=",.2f"):
-    """Stacked bars (or areas) over time, optional dashed previous-period total."""
+    """Spend over time, split by one dimension. Bars by default; 'area' and 'line' variants."""
     if df.empty:
         return None
-    domain = order or list(df.groupby(color)[y].sum().sort_values(ascending=False).index)
-    rng_ = [colors.get(c, "#a3adb8") for c in domain] if colors else SERIES_PALETTE[:len(domain)]
-    sel = alt.selection_point(fields=[color], bind="legend")
+    if kind == "line":
+        return chart_lines(df, x, y, color, grain, colors, order, height, y_title, value_fmt)
+    prefix, _ = _unit(y_title)
+    data, domain, rng_ = _series_setup(df, color, y, colors, order)
+    data = data.groupby([x, color], as_index=False)[y].sum()
+    data["_TOTAL"] = data.groupby(x)[y].transform("sum")
+    data["_SHARE"] = np.where(data["_TOTAL"] > 0, data[y] / data["_TOTAL"], 0)
+    data["_RANK"] = data[color].map({c: i for i, c in enumerate(domain)})
     tu = "yearmonth" if grain == "Month" else "yearmonthdate"
-    # Bars sit on a band scale so their width follows the chart width on any screen.
-    x_enc = (alt.X(f"{tu}({x}):O", axis=alt.Axis(title=None, format=time_format(grain), formatType="time", labelAngle=0,
-                                                   labelOverlap=True, labelColor=MUTED, ticks=False, domain=False, grid=False))
-             if kind == "bar" else alt.X(f"{x}:T", axis=_axis(None, time_format(grain), grid=False)))
-    enc = dict(
-        x=x_enc,
-        y=alt.Y(f"sum({y}):Q", axis=_axis(y_title, "~s"), stack=None if kind == "line" else "zero"),
-        color=alt.Color(f"{color}:N", scale=alt.Scale(domain=domain, range=rng_), sort=domain,
-                        legend=LEGEND(columns=len(domain) if len(domain) <= 5 else 4)),
-        opacity=alt.condition(sel, alt.value(1), alt.value(.18)),
-        tooltip=[alt.Tooltip(f"{tu}({x}):O" if kind == "bar" else f"{x}:T", title=grain,
-                             format="%d %b %Y" if grain != "Month" else "%b %Y", formatType="time"),
-                 alt.Tooltip(f"{color}:N", title=color.replace("_", " ").title()),
-                 alt.Tooltip(f"sum({y}):Q", title=y_title, format=value_fmt)],
-    )
-    data = df.copy()
-    data["rank"] = data[color].map({c: i for i, c in enumerate(domain)})
+    tfmt = "%b %Y" if grain == "Month" else "%a %d %b %Y" if grain == "Day" else "Week of %d %b %Y"
+    single = len(domain) == 1
+    legend_sel = alt.selection_point(fields=[color], bind="legend")
+    hover = alt.selection_point(on="pointerover", clear="pointerout", encodings=["x"])
+    opacity = alt.when(~legend_sel).then(alt.value(.15)).when(~hover).then(alt.value(.55)).otherwise(alt.value(1))
+    tips = [alt.Tooltip(f"{y}:Q", title=y_title, format=value_fmt),
+            alt.Tooltip(f"{color}:N", title=color.replace("_", " ").title()),
+            alt.Tooltip(f"{tu}({x}):O" if kind == "bar" else f"{x}:T", title=grain, format=tfmt, formatType="time")]
+    if not single:
+        tips += [alt.Tooltip("_SHARE:Q", title="Share", format=".0%"),
+                 alt.Tooltip("_TOTAL:Q", title=f"{grain} total", format=value_fmt)]
+    color_enc = alt.Color(f"{color}:N", scale=alt.Scale(domain=domain, range=rng_), sort=domain,
+                          legend=None if single else LEGEND(symbolType="square" if kind == "bar" else "circle",
+                                                            columns=min(len(domain), 4)))
+    y_enc = alt.Y(f"{y}:Q", stack="zero", axis=_axis(y_title, prefix=prefix))
     if kind == "bar":
-        layer = alt.Chart(data).mark_bar(cornerRadiusTopLeft=2, cornerRadiusTopRight=2)
-        enc["order"] = alt.Order("rank:Q")
-    elif kind == "area":
-        layer = alt.Chart(data).mark_area(opacity=.85, interpolate="monotone")
-        enc["order"] = alt.Order("rank:Q")
+        n = data[x].nunique()
+        x_enc = alt.X(f"{tu}({x}):O", scale=alt.Scale(paddingInner=.3, paddingOuter=.15),
+                      axis=alt.Axis(title=None, format=time_format(grain), formatType="time", labelAngle=0,
+                                    labelOverlap="greedy", labelColor=INK2, ticks=False, grid=False, labelPadding=8))
+        kw = dict(stroke=SURFACE, strokeWidth=0 if single else 1.5)
+        if single:
+            kw.update(cornerRadiusTopLeft=4, cornerRadiusTopRight=4)
+        if n <= 14:
+            kw["size"] = 22  # never fill a wide slot: thin bars, air between
+        layer = alt.Chart(data).mark_bar(**kw).encode(x=x_enc, y=y_enc, color=color_enc, order=alt.Order("_RANK:Q"),
+                                                      opacity=opacity, tooltip=tips)
     else:
-        layer = alt.Chart(data).mark_line(strokeWidth=2.2, interpolate="monotone")
-    main = layer.encode(**enc).add_params(sel)
-    layers = [main]
+        x_enc = alt.X(f"{x}:T", axis=alt.Axis(title=None, format=time_format(grain), labelColor=INK2, grid=False,
+                                              labelOverlap="greedy", labelPadding=8, tickCount=8))
+        layer = alt.Chart(data).mark_area(fillOpacity=.24, interpolate="monotone", line={"strokeWidth": 1.6}).encode(
+            x=x_enc, y=y_enc, color=color_enc, order=alt.Order("_RANK:Q"), opacity=opacity, tooltip=tips)
+    layers = [layer.add_params(legend_sel, hover)]
     if prev is not None and not prev.empty:
-        p = alt.Chart(prev).mark_line(strokeDash=[5, 4], strokeWidth=1.8, color="#4b5563").encode(
+        p = alt.Chart(prev).mark_line(strokeDash=[4, 4], strokeWidth=1.5, color=INK3, interpolate="monotone").encode(
             x=alt.X(f"{tu}({x}):O") if kind == "bar" else alt.X(f"{x}:T"), y=alt.Y(f"{y}:Q"),
-            tooltip=[alt.Tooltip("PREV_LABEL:N", title="Previous period"), alt.Tooltip(f"{y}:Q", title=y_title, format=value_fmt)])
+            tooltip=[alt.Tooltip(f"{y}:Q", title="Previous period", format=value_fmt),
+                     alt.Tooltip("PREV_LABEL:N", title="Day")])
         layers.append(p)
     return _style(alt.layer(*layers).properties(height=height))
 
 
 @safe_chart
-def chart_hbar(df, cat, val, color=None, height=None, fmt=",.1f", title=None, color_map=None, max_rows=12):
+def chart_lines(df, x, y, color=None, grain="Day", colors=None, order=None, height=260, y_title="",
+                value_fmt=",.2f", dashed=(), muted=(), before=(), after=()):
+    """Lines over time with a crosshair: hover anywhere and one tooltip lists every series."""
     if df.empty:
         return None
-    d = df.sort_values(val, ascending=False).head(max_rows)
-    h = height or max(120, 30 * len(d) + 30)
-    if color and color_map:
-        c = alt.Color(f"{color}:N", scale=alt.Scale(domain=list(color_map), range=list(color_map.values())), legend=None)
-    elif color:
-        c = alt.Color(f"{color}:N", scale=alt.Scale(range=SERIES_PALETTE), legend=LEGEND(columns=4))
-    else:
-        c = alt.value(ACCENT)
-    ch = alt.Chart(d).mark_bar(cornerRadiusEnd=3).encode(
-        y=alt.Y(f"{cat}:N", sort="-x", axis=alt.Axis(title=None, labelLimit=220, ticks=False, domain=False, labelColor=INK)),
-        x=alt.X(f"{val}:Q", axis=_axis(title, "~s")),
-        color=c,
-        tooltip=[alt.Tooltip(f"{cat}:N"), alt.Tooltip(f"{val}:Q", format=fmt)] + ([alt.Tooltip(f"{color}:N")] if color else []),
-    )
-    text = ch.mark_text(align="left", dx=4, color=MUTED, fontSize=11).encode(text=alt.Text(f"{val}:Q", format="~s"), color=alt.value(MUTED))
-    return _style((ch + text).properties(height=h))
+    prefix, _ = _unit(y_title)
+    data = df.copy()
+    if color is None:
+        color = "_SERIES"
+        data[color] = y_title or "Value"
+    data, domain, rng_ = _series_setup(data, color, y, colors, order)
+    rng_ = [INK3 if k in muted else c for k, c in zip(domain, rng_)]
+    data = data.groupby([x, color], as_index=False)[y].sum()
+    data[x] = pd.to_datetime(data[x])
+    single = len(domain) == 1
+    tfmt = "%b %Y" if grain == "Month" else "%a %d %b %Y"
+    x_enc = alt.X(f"{x}:T", axis=alt.Axis(title=None, format=time_format(grain), labelColor=INK2, grid=False,
+                                          labelOverlap="greedy", labelPadding=8, tickCount=8))
+    color_enc = alt.Color(f"{color}:N", scale=alt.Scale(domain=domain, range=rng_), sort=domain,
+                          legend=None if single else LEGEND(symbolType="stroke", symbolStrokeWidth=2.5, columns=min(len(domain), 4)))
+    dash_enc = alt.StrokeDash(f"{color}:N", scale=alt.Scale(domain=domain, range=[[5, 4] if k in dashed else [1, 0] for k in domain]),
+                              legend=None)
+    base = alt.Chart(data).encode(x=x_enc, y=alt.Y(f"{y}:Q", axis=_axis(y_title, prefix=prefix)), color=color_enc)
+    lines = base.mark_line(strokeWidth=2, interpolate="monotone", strokeCap="round", strokeJoin="round").encode(strokeDash=dash_enc)
+    # Crosshair: a wide table with one column per series, so a single tooltip lists them all.
+    keys = {k: f"s{i}" for i, k in enumerate(domain)}
+    wide = data.pivot_table(index=x, columns=color, values=y, aggfunc="sum").rename(columns=keys).reset_index()
+    nearest = alt.selection_point(nearest=True, on="pointerover", clear="pointerout", fields=[x], empty=False)
+    tips = [alt.Tooltip(f"{x}:T", title=grain if grain != "Day" else "Day", format=tfmt)] + \
+           [alt.Tooltip(f"{keys[k]}:Q", title=k, format=value_fmt) for k in domain if keys[k] in wide.columns]
+    rule = alt.Chart(wide).mark_rule(color=BASELINE, strokeWidth=1).encode(
+        x=f"{x}:T", opacity=alt.when(nearest).then(alt.value(1)).otherwise(alt.value(0)), tooltip=tips).add_params(nearest)
+    dots = base.mark_point(filled=True, size=64, stroke=SURFACE, strokeWidth=2, opacity=1).encode(
+        opacity=alt.when(nearest).then(alt.value(1)).otherwise(alt.value(0))).transform_filter(nearest)
+    return _style(alt.layer(*before, lines, *after, rule, dots).properties(height=height))
 
 
 @safe_chart
-def chart_heatmap(df, x, y, val, x_title=None, y_title=None, y_sort=None, height=230):
+def chart_hbar(df, cat, val, color=None, height=None, fmt=",.1f", title=None, color_map=None, max_rows=12,
+               prefix="", suffix=""):
+    """Ranked bars: thin, rounded at the end, value printed at the tip. Coloured by `color` only when
+    that is an identity (a legend then names it); a single series is always one colour."""
     if df.empty:
         return None
-    ch = alt.Chart(df).mark_rect(cornerRadius=2).encode(
-        x=alt.X(f"{x}:O", axis=alt.Axis(title=x_title, labelColor=MUTED, ticks=False, domain=False, labelAngle=0)),
-        y=alt.Y(f"{y}:O", sort=y_sort, axis=alt.Axis(title=y_title, labelColor=MUTED, ticks=False, domain=False, labelOverlap=False)),
-        color=alt.Color(f"{val}:Q", scale=alt.Scale(scheme="blues"), legend=alt.Legend(orient="right", title=None, gradientLength=120)),
-        tooltip=[alt.Tooltip(f"{y}:O"), alt.Tooltip(f"{x}:O"), alt.Tooltip(f"{val}:Q", format=",.3f")])
-    return _style(ch.properties(height=height))
+    d = df.copy()
+    d[cat] = d[cat].fillna("(none)").astype(str)
+    totals = d.groupby(cat)[val].sum().sort_values(ascending=False).head(max_rows)
+    order = list(totals.index)
+    d = d[d[cat].isin(order)]
+    if prefix == "" and suffix == "":
+        t = (title or "").lower()
+        prefix, suffix = ("$", "") if t.startswith("usd") else ("", " cr") if t.startswith("credit") else ("", "")
+    lab = pd.DataFrame({cat: order, "_V": totals.values, "_LABEL": [_fmt(v, prefix, suffix) for v in totals.values]})
+    hover = alt.selection_point(on="pointerover", clear="pointerout", fields=[cat])
+    y_enc = alt.Y(f"{cat}:N", sort=order, axis=alt.Axis(title=None, labelLimit=210, labelColor=INK, labelFontSize=12,
+                                                         ticks=False, domain=False, labelPadding=8))
+    xmax = float(totals.max()) * 1.2 if len(totals) and totals.max() > 0 else 1
+    x_enc = alt.X(f"sum({val}):Q", axis=None, scale=alt.Scale(domain=[0, xmax]))
+    tips = [alt.Tooltip(f"{cat}:N", title=cat.replace("_", " ").title()),
+            alt.Tooltip(f"sum({val}):Q", title=title or val.replace("_", " ").title(), format=fmt)]
+    if color:
+        d, domain, rng_ = _series_setup(d, color, val, color_map)
+        c = alt.Color(f"{color}:N", scale=alt.Scale(domain=domain, range=rng_), sort=domain,
+                      legend=None if len(domain) == 1 else LEGEND(symbolType="square", columns=min(len(domain), 3)))
+        tips.insert(1, alt.Tooltip(f"{color}:N", title=color.replace("_", " ").title()))
+        bars = alt.Chart(d).mark_bar(size=16, stroke=SURFACE, strokeWidth=1.5).encode(
+            y=y_enc, x=x_enc, color=c, order=alt.Order(f"{color}:N"), tooltip=tips)
+    else:
+        bars = alt.Chart(d).mark_bar(size=16, cornerRadiusEnd=4, color=ACCENT).encode(y=y_enc, x=x_enc, tooltip=tips)
+    bars = bars.encode(opacity=alt.when(hover).then(alt.value(1)).otherwise(alt.value(.72))).add_params(hover) \
+        if not color else bars
+    text = alt.Chart(lab).mark_text(align="left", dx=6, color=INK2, fontSize=11.5, fontWeight=500).encode(
+        y=alt.Y(f"{cat}:N", sort=order), x=alt.X("_V:Q", axis=None), text="_LABEL:N")
+    h = height or max(110, 30 * len(order) + (44 if color else 12))
+    return _style(alt.layer(bars, text).properties(height=h))
+
+
+@safe_chart
+def chart_heatmap(df, x, y, val, x_title=None, y_title=None, y_sort=None, height=230, value_fmt=",.3f"):
+    """Magnitude on a grid: one hue, light to dark, 2px surface gaps between cells."""
+    if df.empty:
+        return None
+    ch = alt.Chart(df).mark_rect(cornerRadius=3, stroke=SURFACE, strokeWidth=2).encode(
+        x=alt.X(f"{x}:O", axis=alt.Axis(title=x_title, labelColor=INK2, titleColor=INK2, ticks=False, domain=False, labelAngle=0,
+                                        labelExpr="datum.value % 3 == 0 ? datum.value : ''")),
+        y=alt.Y(f"{y}:O", sort=y_sort, axis=alt.Axis(title=y_title, labelColor=INK2, ticks=False, domain=False, labelOverlap=False)),
+        color=alt.Color(f"{val}:Q", scale=alt.Scale(range=[SEQ_BLUE[0], SEQ_BLUE[3], SEQ_BLUE[6]]),
+                        legend=alt.Legend(orient="bottom", title=None, gradientLength=160, gradientThickness=8,
+                                          labelColor=INK2, direction="horizontal")),
+        tooltip=[alt.Tooltip(f"{y}:O", title=y_title or y.title()), alt.Tooltip(f"{x}:O", title=x_title or x.title()),
+                 alt.Tooltip(f"{val}:Q", title="Average", format=value_fmt)])
+    return _style(ch.properties(height=height)).configure_axisX(domain=False)
+
+
+@safe_chart
+def chart_flagged_bars(df, x, y, flag, baseline=None, height=260, y_title="", value_fmt=",.2f",
+                       flags=(("Normal", SEQ_BLUE[1]), ("Spike", STATUS["critical"]), ("New spend", STATUS["warning"]))):
+    """Daily bars against a baseline line; flagged days take a status colour and a legend entry."""
+    if df.empty:
+        return None
+    prefix, _ = _unit(y_title)
+    dom, rng_ = [f_ for f_, _ in flags], [c for _, c in flags]
+    tips = [alt.Tooltip(f"{y}:Q", title=y_title or "Value", format=value_fmt), alt.Tooltip(f"{flag}:N", title="Signal"),
+            alt.Tooltip(f"{x}:T", title="Day", format="%a %d %b %Y")]
+    if baseline:
+        tips.insert(1, alt.Tooltip(f"{baseline}:Q", title="28-day average", format=value_fmt))
+    bars = alt.Chart(df).mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3).encode(
+        x=alt.X(f"yearmonthdate({x}):O", scale=alt.Scale(paddingInner=.3),
+                axis=alt.Axis(title=None, format="%d %b", formatType="time", labelAngle=0, labelOverlap="greedy",
+                              labelColor=INK2, grid=False, labelPadding=8)),
+        y=alt.Y(f"{y}:Q", axis=_axis(y_title, prefix=prefix)),
+        color=alt.Color(f"{flag}:N", scale=alt.Scale(domain=dom, range=rng_), legend=LEGEND(symbolType="square", columns=len(dom))),
+        tooltip=tips)
+    layers = [bars]
+    if baseline:
+        layers.append(alt.Chart(df).mark_line(color=INK2, strokeWidth=1.5, interpolate="monotone").encode(
+            x=f"yearmonthdate({x}):O", y=f"{baseline}:Q"))
+    return _style(alt.layer(*layers).properties(height=height))
 
 
 def kind_badge(kind):
@@ -1659,6 +2035,20 @@ def movers_html(cur, prev, key, val, f, limit=5):
     return "".join(rows)
 
 
+@st.fragment
+def movers_panel(cur, prev, f):
+    """Switching between services and warehouses re-runs only this panel."""
+    by = st.segmented_control("Changed by", ["Service", "Warehouse"], default="Service",
+                              key="ov_movers", label_visibility="collapsed") or "Service"
+    if by == "Service":
+        md(st, movers_html(cur, prev, "SERVICE", "TOTAL_CREDITS", f), unsafe_allow_html=True)
+    else:
+        whd = load("VW_WAREHOUSE_DAILY", f.fetch_start, f.end)
+        md(st, movers_html(between(whd, "USAGE_DATE", f.start, f.end), between(whd, "USAGE_DATE", f.pstart, f.pend),
+                           "WAREHOUSE_NAME", "CREDITS_USED", f), unsafe_allow_html=True)
+    link("Explorer", "Break it down in Explorer")
+
+
 def page_overview():
     f = Filters()
     month_start = f.today.replace(day=1)
@@ -1717,48 +2107,37 @@ def page_overview():
         if len(spikes):
             s0 = spikes.iloc[0]
             ratio = s0["DAILY_CREDITS"] / s0["AVG_14D"] if s0.get("AVG_14D") else None
-            with st.container(border=True):
+            with _container(_seq("ci-attn")):
                 a, b = st.columns([5, 1.3], vertical_alignment="center")
-                md(a, f":orange[**{len(spikes)} cost spike{'s' if len(spikes) != 1 else ''} in this period.**] "
-                           f"Largest: **{s0['WAREHOUSE_NAME']}** on {pd.Timestamp(s0['USAGE_DATE']):%d %b} — "
-                           f"{money(s0['DAILY_CREDITS'], f)}" + (f", {ratio:.1f}× its usual day." if ratio else "."))
+                md(a, f"<div class='ci-alert'>{status_badge('Cost spike')}<b>{len(spikes)} spike{'s' if len(spikes) != 1 else ''} "
+                      f"in this period.</b> Largest: <b>{s0['WAREHOUSE_NAME']}</b> on {pd.Timestamp(s0['USAGE_DATE']):%d %b}, "
+                      f"{money(s0['DAILY_CREDITS'], f)}" + (f", {ratio:.1f}× its usual day.</div>" if ratio else ".</div>"),
+                   unsafe_allow_html=True)
                 with b:
                     link("Budget & forecast", "Investigate")
 
     left, right = st.columns([2.1, 1], gap="medium")
-    with left:
-        with st.container(border=True):
-            grain = grain_for(f.days)
-            section("Spend by category", f"{grain_word(grain)} totals · {f.range_text}" + (" · dashed line is the previous period" if f.compare and grain == "Day" else ""))
-            data = cur.assign(BUCKET=bucket(cur["USAGE_DATE"], grain)).groupby(["BUCKET", "CATEGORY"], as_index=False)["TOTAL_CREDITS"].sum()
-            data["VALUE"] = scale(data["TOTAL_CREDITS"], f)
-            prev_line = None
-            if f.compare and grain == "Day" and not prev.empty:
-                offset = pd.Timestamp(f.start) - pd.Timestamp(f.pstart)
-                prev_line = prev.groupby("USAGE_DATE", as_index=False)["TOTAL_CREDITS"].sum()
-                prev_line["BUCKET"] = prev_line["USAGE_DATE"] + offset
-                prev_line = prev_line[prev_line["BUCKET"] <= pd.Timestamp(f.end)]
-                prev_line["VALUE"] = scale(prev_line["TOTAL_CREDITS"], f)
-                prev_line["PREV_LABEL"] = prev_line["USAGE_DATE"].dt.strftime("%d %b %Y")
-            order = [c for c in CATEGORY_COLORS if c in set(data["CATEGORY"])]
-            show(chart_stacked(data, "BUCKET", "VALUE", "CATEGORY", grain, CATEGORY_COLORS, order, height=310,
-                               prev=prev_line, y_title=unit_title(f)))
-    with right:
-        with st.container(border=True):
-            section("What changed", f"vs {f.prev_text}" if f.compare else "Turn on Compare to see changes")
-            if f.compare:
-                by = st.segmented_control("Changed by", ["Service", "Warehouse"], default="Service",
-                                          key="ov_movers", label_visibility="collapsed") or "Service"
-                if by == "Service":
-                    md(st, movers_html(cur, prev, "SERVICE", "TOTAL_CREDITS", f), unsafe_allow_html=True)
-                else:
-                    whd = load("VW_WAREHOUSE_DAILY", f.fetch_start, f.end)
-                    md(st, movers_html(between(whd, "USAGE_DATE", f.start, f.end), between(whd, "USAGE_DATE", f.pstart, f.pend),
-                                            "WAREHOUSE_NAME", "CREDITS_USED", f), unsafe_allow_html=True)
-                link("Explorer", "Break it down in Explorer")
+    grain = grain_for(f.days)
+    with left, card("Spend by category", f"{grain_word(grain)} totals · {f.range_text}"
+                    + (" · dashed line is the previous period" if f.compare and grain == "Day" else "")):
+        data = cur.assign(BUCKET=bucket(cur["USAGE_DATE"], grain)).groupby(["BUCKET", "CATEGORY"], as_index=False)["TOTAL_CREDITS"].sum()
+        data["VALUE"] = scale(data["TOTAL_CREDITS"], f)
+        prev_line = None
+        if f.compare and grain == "Day" and not prev.empty:
+            offset = pd.Timestamp(f.start) - pd.Timestamp(f.pstart)
+            prev_line = prev.groupby("USAGE_DATE", as_index=False)["TOTAL_CREDITS"].sum()
+            prev_line["BUCKET"] = prev_line["USAGE_DATE"] + offset
+            prev_line = prev_line[prev_line["BUCKET"] <= pd.Timestamp(f.end)]
+            prev_line["VALUE"] = scale(prev_line["TOTAL_CREDITS"], f)
+            prev_line["PREV_LABEL"] = prev_line["USAGE_DATE"].dt.strftime("%d %b %Y")
+        order = [c for c in CATEGORY_COLORS if c in set(data["CATEGORY"])]
+        show(chart_stacked(data, "BUCKET", "VALUE", "CATEGORY", grain, CATEGORY_COLORS, order, height=310,
+                           prev=prev_line, y_title=unit_title(f)))
+    with right, card("What changed", f"Largest movers vs {f.prev_text}" if f.compare else "Turn on Compare in Options to see changes"):
+        if f.compare:
+            movers_panel(cur, prev, f)
 
-    with st.container(border=True):
-        section("Top opportunities", "Ranked by estimated monthly savings. Full list on the Savings page.")
+    with card("Top opportunities", "Ranked by estimated monthly savings, last 30 days. The full list is on Savings."):
         if recs.empty:
             st.caption("No recommendations right now. Data health shows whether every advisor view loaded.")
         else:
@@ -1788,6 +2167,7 @@ DIMENSIONS = {
 
 @st.fragment
 def explorer_body():
+    st.session_state["_ui_seq"] = 500
     f = Filters()
     dim = st.pills("Group by", list(DIMENSIONS), default="Service", key="ex_dim") or "Service"
     c2, c3, c4 = st.columns([1.6, 1.4, 1], vertical_alignment="bottom")
@@ -1829,20 +2209,20 @@ def explorer_body():
     plot = plot.groupby(["BUCKET", "SERIES"], as_index=False)[val].sum()
     plot["VALUE"] = scale(plot[val], f)
     order = [k for k in keep if k in set(plot["SERIES"])] + (["Other"] if "Other" in set(plot["SERIES"]) else [])
-    colors = CATEGORY_COLORS if dim == "Category" else {k: SERIES_PALETTE[i % 10] for i, k in enumerate(order)}
-    colors["Other"] = "#c4cbd3"
+    colors = dict(CATEGORY_COLORS) if dim == "Category" else {}
+    colors["Other"] = OTHER
     total, ptotal = num(cur, val), num(prev, val)
-    with st.container(border=True):
+    with card():
         a, b = st.columns([3, 1])
-        md(a, f"<div class='ci-h'>{money(total, f, compact=False)} <span class='ci-note'>· {f.range_text}</span></div>",
+        md(a, f"<div class='ci-h' style='font-size:1.35rem'>{money(total, f, compact=False)} <span class='ci-note'>· {dim.lower()} · {f.range_text}</span></div>",
                    unsafe_allow_html=True)
         if f.compare and ptotal:
             p = pct_change(total, ptotal)
             md(b, f"<div style='text-align:right' class='{'ci-up' if p > 0 else 'ci-down'}'>"
                        f"{p:+.1f}% vs previous ({money(ptotal, f)})</div>", unsafe_allow_html=True)
         st.caption(note + (f" The first and last {grain.lower()} can be partial, so they may look low." if grain != "Day" else ""))
-        show(chart_stacked(plot, "BUCKET", "VALUE", "SERIES", grain, colors, order, height=330,
-                           kind={"Bars": "bar", "Lines": "line", "Area": "area"}[kind], y_title=unit_title(f)))
+        show(chart_stacked(plot, "BUCKET", "VALUE", "SERIES", grain, colors or None, None if dim != "Category" else order,
+                           height=330, kind={"Bars": "bar", "Lines": "line", "Area": "area"}[kind], y_title=unit_title(f)))
     # Breakdown table: select a row to focus the chart on it.
     cur_t = cur.groupby("ITEM")[val].sum()
     prev_t = prev.groupby("ITEM")[val].sum()
@@ -1863,8 +2243,8 @@ def explorer_body():
     }
     if not f.compare:
         tbl = tbl.drop(columns=["Previous", "Change %"])
-    st.caption("Select a row to focus the chart on it. Clear the filter above to see everything again.")
-    ev = table(tbl, cfg, key=f"ex_tbl_{dim}", select=True)
+    with card(f"Breakdown by {dim.lower()}", "Select a row to focus the chart on it. Clear the filter above to see everything again."):
+        ev = table(tbl, cfg, key=f"ex_tbl_{dim}", select=True)
     rows = getattr(getattr(ev, "selection", None), "rows", []) if ev is not None else []
     if rows:
         picked = tbl.iloc[rows[0]][dim]
@@ -1925,7 +2305,7 @@ def page_savings():
     if view.empty:
         empty("Nothing to show with these filters")
     for i, r in view.iterrows():
-        with st.container(border=True):
+        with _container(_seq("ci-card")):
             c1, c2, c3 = st.columns([6, 1.5, 1.2], vertical_alignment="top")
             md(c1, f"{kind_badge(r['kind'])}{badge(r['area'], '#475569', '#eef1f4')}"
                         f"<div class='ci-rec-title' style='margin-top:6px'>{r['title']}</div>"
@@ -2025,14 +2405,12 @@ def page_warehouses():
         "P95 s": st.column_config.NumberColumn(format="%.1f"),
         "Trend": st.column_config.LineChartColumn(f"Trend ({grain.lower()})"),
     }
-    st.caption("Select a warehouse to see its detail.")
-    ev = table(tbl, cfg, key="wh_tbl", select=True)
+    with card("All warehouses", f"Ranked by spend · {f.range_text}. Select a row to open that warehouse below."):
+        ev = table(tbl, cfg, key="wh_tbl", select=True)
     sel_rows = getattr(getattr(ev, "selection", None), "rows", []) if ev is not None else []
     w = tbl.iloc[sel_rows[0]]["Warehouse"] if sel_rows else tbl.iloc[0]["Warehouse"]
     r = tbl[tbl["Warehouse"] == w].iloc[0]
-    with st.container(border=True):
-        md(st, f"<div class='ci-h'>{w} <span class='ci-note'>· {r['Size'] or 'size unknown'} · {r['Verdict']}</span></div>",
-                    unsafe_allow_html=True)
+    with card(f"{w}", f"{r['Size'] or 'Size unknown'} · verdict: {r['Verdict']} · {f.range_text}"):
         d1, d2 = st.columns([1.6, 1], gap="medium")
         with d1:
             section("Useful vs idle compute", "Query compute is work attributed to queries. Idle is billed time with no query running.")
@@ -2046,7 +2424,7 @@ def page_warehouses():
                 m["PART"] = m["PART"].map({"QUERY_CREDITS": "Query compute", "IDLE_CREDITS": "Idle", "CLOUD_SERVICES_CREDITS": "Cloud services"})
                 m["VALUE"] = scale(m["CR"], f)
                 show(chart_stacked(m, "BUCKET", "VALUE", "PART", grain,
-                                   {"Query compute": "#2f6fdf", "Idle": "#f0a020", "Cloud services": "#8fb5f5"},
+                                   {"Query compute": SERIES[0], "Idle": SERIES[1], "Cloud services": SERIES[2]},
                                    ["Query compute", "Idle", "Cloud services"], height=250, y_title=unit_title(f)))
         with d2:
             section("When it burns credits", "Average credits per hour, last 30 days")
@@ -2078,7 +2456,7 @@ def page_warehouses():
                 per_day = res.groupby("USAGE_DATE")["EVENT_COUNT"].sum().mean()
                 tip = " Frequent resumes empty the local cache and each one bills at least 60 seconds." if per_day > 15 else ""
                 advice.append(f"{badge('Events', '#334155', '#eef1f4')}Resumes about **{per_day:.0f} times a day**.{tip}")
-        section("What to do")
+        md(st, "<div class='ci-kicker'>What to do</div>", unsafe_allow_html=True)
         md(st, "\n\n".join(advice) if advice else "Nothing flagged for this warehouse.", unsafe_allow_html=True)
 
 
@@ -2115,32 +2493,31 @@ def page_queries():
         kpi("Queued", f"{qpct:.1f}%" if qpct is not None else "—",
             f"{qpct - pqpct:+.1f} pts" if f.compare and qpct is not None and pqpct is not None else None,
             help="Share of queries that waited for a free slot on a busy warehouse.")
-    with st.container(border=True):
-        grain = grain_for(f.days)
-        section("Query volume by warehouse", grain_word(grain))
+    grain = grain_for(f.days)
+    with card("Query volume by warehouse", f"{grain_word(grain)} query count · {f.range_text}"):
         vol = cur.assign(BUCKET=bucket(cur["QUERY_DATE"], grain)).groupby(["BUCKET", "WAREHOUSE_NAME"], as_index=False)["TOTAL_QUERIES"].sum()
         show(chart_stacked(vol, "BUCKET", "TOTAL_QUERIES", "WAREHOUSE_NAME", grain, height=240, y_title="Queries", value_fmt=",.0f"))
-    t1, t2, t3, t4, t5 = st.tabs(["Most expensive", "Repeated", "Failures", "Scans & spills", "Snowflake insights"])
-    with t1:
+
+    def _s1():
         top = load("VW_TOP_EXPENSIVE_QUERIES", f.start, f.end)
         if top.empty:
             empty_for("VW_TOP_EXPENSIVE_QUERIES", f, "expensive statements")
         else:
-            st.caption("Credits are estimated as runtime × warehouse size; concurrent queries share a warehouse, so treat them as an upper bound.")
             t = top.sort_values("ESTIMATED_CREDITS", ascending=False).head(100)
             t = t.assign(EST=scale(t["ESTIMATED_CREDITS"], f))
-            table(t[["QUERY_DATE", "USER_NAME", "WAREHOUSE_NAME", "WAREHOUSE_SIZE", "EST", "ELAPSED_SECONDS", "GB_SCANNED", "QUERY_SNIPPET", "QUERY_ID"]],
-                  {"QUERY_DATE": st.column_config.DateColumn("Date", format="D MMM"),
-                   "USER_NAME": "User", "WAREHOUSE_NAME": "Warehouse", "WAREHOUSE_SIZE": "Size",
-                   "EST": st.column_config.NumberColumn("Est. cost", format="$%.3f" if f.usd else "%.4f cr"),
-                   "ELAPSED_SECONDS": st.column_config.NumberColumn("Runtime s", format="%.0f"),
-                   "GB_SCANNED": st.column_config.NumberColumn("GB scanned", format="%.1f"),
-                   "QUERY_SNIPPET": st.column_config.TextColumn("SQL", width="large"), "QUERY_ID": "Query ID"}, height=420)
-    with t2:
+            with card("Most expensive statements", f"Top 100 by estimated cost · {f.range_text}. Cost is runtime × warehouse size, "
+                      "an upper bound because concurrent queries share a warehouse."):
+                table(t[["QUERY_DATE", "USER_NAME", "WAREHOUSE_NAME", "WAREHOUSE_SIZE", "EST", "ELAPSED_SECONDS", "GB_SCANNED", "QUERY_SNIPPET", "QUERY_ID"]],
+                      {"QUERY_DATE": st.column_config.DateColumn("Date", format="D MMM"),
+                       "USER_NAME": "User", "WAREHOUSE_NAME": "Warehouse", "WAREHOUSE_SIZE": "Size",
+                       "EST": st.column_config.NumberColumn("Est. cost", format="$%.3f" if f.usd else "%.4f cr"),
+                       "ELAPSED_SECONDS": st.column_config.NumberColumn("Runtime s", format="%.0f"),
+                       "GB_SCANNED": st.column_config.NumberColumn("GB scanned", format="%.1f"),
+                       "QUERY_SNIPPET": st.column_config.TextColumn("SQL", width="large"), "QUERY_ID": "Query ID"}, height=420)
+    def _s2():
         pat, dup = load("VW_EXPENSIVE_QUERY_PATTERNS"), load("VW_DUPLICATE_QUERIES")
         a, b = st.columns(2)
-        with a:
-            section("Costliest query shapes", "Last 30 days, grouped by parameterized hash")
+        with a, card("Costliest query shapes", "Last 30 days, grouped by parameterized hash"):
             if pat.empty:
                 empty_for("VW_EXPENSIVE_QUERY_PATTERNS")
             else:
@@ -2150,8 +2527,7 @@ def page_queries():
                        "EXECUTION_COUNT": st.column_config.NumberColumn("Runs", format="%d"),
                        "TOTAL_CREDITS": st.column_config.NumberColumn("Credits", format="%.2f"),
                        "AVG_CREDITS_PER_EXEC": st.column_config.NumberColumn("Per run", format="%.4f")})
-        with b:
-            section("Repeated many times", "Same shape run 50+ times in 7 days: candidates for caching")
+        with b, card("Repeated many times", "Same shape run 50+ times in 7 days: candidates for caching"):
             if dup.empty:
                 empty_for("VW_DUPLICATE_QUERIES")
             else:
@@ -2159,7 +2535,7 @@ def page_queries():
                       {"QUERY_PARAMETERIZED_HASH": "Hash", "WAREHOUSE_NAME": "Warehouse",
                        "EXECUTION_COUNT": st.column_config.NumberColumn("Runs (7d)", format="%d"), "UNIQUE_USERS": "Users",
                        "TOTAL_CREDITS_WASTED": st.column_config.NumberColumn("Credits (7d)", format="%.2f")})
-    with t3:
+    def _s3():
         fl = load("VW_FAILED_QUERIES", f.start, f.end)
         if fl.empty:
             empty_for("VW_FAILED_QUERIES", f, "failed queries")
@@ -2168,13 +2544,13 @@ def page_queries():
                                                                    Users=("USER_NAME", lambda s: ", ".join(sorted(set(map(str, s)))[:4])))
             g = g.sort_values("Failures", ascending=False)
             g["Wasted"] = g["Wasted"] / 3600
-            table(g, {"ERROR_MESSAGE": st.column_config.TextColumn("Error", width="large"),
-                      "Failures": st.column_config.NumberColumn(format="%d"),
-                      "Wasted": st.column_config.NumberColumn("Runtime lost (h)", format="%.1f"), "Users": "Users"})
-    with t4:
+            with card("Failures by error", f"Grouped by error message · {f.range_text}. Failed runs still bill warehouse time."):
+                table(g, {"ERROR_MESSAGE": st.column_config.TextColumn("Error", width="large"),
+                          "Failures": st.column_config.NumberColumn(format="%d"),
+                          "Wasted": st.column_config.NumberColumn("Runtime lost (h)", format="%.1f"), "Users": "Users"})
+    def _s4():
         a, b = st.columns(2)
-        with a:
-            section("Full table scans", "Scanned 90%+ of partitions on tables with 100+ partitions")
+        with a, card("Full table scans", "Scanned 90%+ of partitions on tables with 100+ partitions"):
             sc = load("VW_FULL_TABLE_SCANS", f.start, f.end)
             if sc.empty:
                 empty_for("VW_FULL_TABLE_SCANS", f, "full scans")
@@ -2183,8 +2559,7 @@ def page_queries():
                       {"QUERY_DATE": st.column_config.DateColumn("Date", format="D MMM"), "USER_NAME": "User", "WAREHOUSE_NAME": "Warehouse",
                        "SCANNED_GB": st.column_config.NumberColumn("GB", format="%.1f"),
                        "DURATION_SEC": st.column_config.NumberColumn("Seconds", format="%.0f"), "QUERY_ID": "Query ID"})
-        with b:
-            section("Spilling queries", "Remote spill means the warehouse ran out of memory and local disk")
+        with b, card("Spilling queries", "Remote spill means the warehouse ran out of memory and local disk"):
             sp = load("VW_SPILLING_QUERIES", f.start, f.end)
             if sp.empty:
                 empty_for("VW_SPILLING_QUERIES", f, "spilling queries")
@@ -2193,19 +2568,17 @@ def page_queries():
                       {"QUERY_DATE": st.column_config.DateColumn("Date", format="D MMM"), "USER_NAME": "User", "WAREHOUSE_NAME": "Warehouse",
                        "LOCAL_SPILL_GB": st.column_config.NumberColumn("Local GB", format="%.1f"),
                        "REMOTE_SPILL_GB": st.column_config.NumberColumn("Remote GB", format="%.1f"), "QUERY_ID": "Query ID"})
-    with t5:
+    def _s5():
         qi = load("VW_QUERY_INSIGHTS", f.start, f.end)
         a, b = st.columns([1, 1.3])
-        with a:
-            section("Snowflake's own flags", "ACCOUNT_USAGE.QUERY_INSIGHTS")
+        with a, card("Snowflake's own flags", "ACCOUNT_USAGE.QUERY_INSIGHTS"):
             if qi.empty:
                 empty_for("VW_QUERY_INSIGHTS", f, "query insights")
             else:
                 g = qi[qi["IS_OPPORTUNITY"].astype(bool)].groupby("INSIGHT_TYPE_ID", as_index=False)["QUERIES_FLAGGED"].sum()
                 g["Insight"] = g["INSIGHT_TYPE_ID"].str.replace("QUERY_INSIGHT_", "").str.replace("_", " ").str.capitalize()
                 show(chart_hbar(g, "Insight", "QUERIES_FLAGGED", fmt=",.0f", title="Queries flagged"))
-        with b:
-            section("Pruning advisor", "Filter columns that prune poorly, last 30 days")
+        with b, card("Pruning advisor", "Filter columns that prune poorly, last 30 days"):
             pr = load("VW_PRUNING_AND_OPTIMA_ADVISOR")
             if pr.empty:
                 empty_for("VW_PRUNING_AND_OPTIMA_ADVISOR")
@@ -2214,6 +2587,8 @@ def page_queries():
                       {"TABLE_NAME": "Table", "COLUMN_NAME": "Column", "TOTAL_QUERIES": st.column_config.NumberColumn("Queries", format="%d"),
                        "PRUNE_EFFICIENCY_PCT": st.column_config.ProgressColumn("Pruned", format="%.0f%%", min_value=0, max_value=100),
                        "ACTION_RECOMMENDATION": st.column_config.TextColumn("Advice", width="large")})
+
+    page_sections("q_section", {"Most expensive": _s1, "Repeated": _s2, "Failures": _s3, "Scans & spills": _s4, "Snowflake insights": _s5})
 
 
 # -----------------------------------------------------------------------------
@@ -2245,16 +2620,17 @@ def page_ai_legacy():
     with c4:
         kpi("People using AI", f"{users['USER_NAME'].nunique() if not users.empty else 0}",
             help="Distinct users across Cortex Code, SQL functions, Analyst, Agents and Intelligence.")
-    t1, t2, t3 = st.tabs(["Products", "Models", "People"])
-    with t1:
+
+    def _s1():
         if cur.empty:
             empty_for("VW_CORTEX_AI_USAGE", f, "AI product usage")
         else:
             grain = grain_for(f.days)
             d = cur.assign(BUCKET=bucket(cur["USAGE_DATE"], grain)).groupby(["BUCKET", "PRODUCT"], as_index=False)["CREDITS_USED"].sum()
             d["VALUE"] = scale(d["CREDITS_USED"], f)
-            show(chart_stacked(d, "BUCKET", "VALUE", "PRODUCT", grain, height=300, y_title=unit_title(f)))
-    with t2:
+            with card("AI spend by product", f"{grain_word(grain)} metered AI credits · {f.range_text}"):
+                show(chart_stacked(d, "BUCKET", "VALUE", "PRODUCT", grain, height=300, y_title=unit_title(f)))
+    def _s2():
         if models.empty:
             empty_for("VW_CORTEX_MODEL_USAGE", f, "model usage")
         else:
@@ -2264,28 +2640,25 @@ def page_ai_legacy():
             m["Cost"] = scale(m["TOTAL_CREDITS"], f)
             m["Per 1M tokens"] = scale(m["Per 1M tokens"], f)
             m = m.sort_values("Cost", ascending=False)
-            table(m[["FUNCTION_NAME", "MODEL_NAME", "INVOCATIONS", "TOTAL_TOKENS", "Cost", "Per 1M tokens", "Share"]],
-                  {"FUNCTION_NAME": "Function", "MODEL_NAME": "Model", "INVOCATIONS": st.column_config.NumberColumn("Calls", format="%d"),
-                   "TOTAL_TOKENS": st.column_config.NumberColumn("Tokens", format="%d"),
-                   "Cost": st.column_config.NumberColumn(format="$%.2f" if f.usd else "%.2f cr"),
-                   "Per 1M tokens": st.column_config.NumberColumn(format="$%.2f" if f.usd else "%.3f cr"),
-                   "Share": st.column_config.ProgressColumn(format="%.0f%%", min_value=0, max_value=100)})
+            with card("Models", f"AI function calls, tokens and unit cost · {f.range_text}"):
+                table(m[["FUNCTION_NAME", "MODEL_NAME", "INVOCATIONS", "TOTAL_TOKENS", "Cost", "Per 1M tokens", "Share"]],
+                      {"FUNCTION_NAME": "Function", "MODEL_NAME": "Model", "INVOCATIONS": st.column_config.NumberColumn("Calls", format="%d"),
+                       "TOTAL_TOKENS": st.column_config.NumberColumn("Tokens", format="%d"),
+                       "Cost": st.column_config.NumberColumn(format="$%.2f" if f.usd else "%.2f cr"),
+                       "Per 1M tokens": st.column_config.NumberColumn(format="$%.2f" if f.usd else "%.3f cr"),
+                       "Share": st.column_config.ProgressColumn(format="%.0f%%", min_value=0, max_value=100)})
             st.caption("Per 1M tokens compares models doing the same job. A cheaper model for classification or summaries is often the biggest AI saving.")
-    with t3:
+    def _s3():
         if users.empty:
             empty_for("VW_AI_USER_ATTRIBUTION", f, "per-person AI usage")
         else:
             u = users.groupby(["USER_NAME", "SURFACE"], as_index=False)[["CREDITS", "REQUESTS"]].sum()
             u["VALUE"] = scale(u["CREDITS"], f)
-            tot = u.groupby("USER_NAME")["VALUE"].sum().sort_values(ascending=False)
-            u = u[u["USER_NAME"].isin(tot.index[:12])]
-            ch = alt.Chart(u).mark_bar(cornerRadiusEnd=2).encode(
-                y=alt.Y("USER_NAME:N", sort=list(tot.index[:12]), axis=alt.Axis(title=None, ticks=False, domain=False)),
-                x=alt.X("sum(VALUE):Q", axis=_axis(unit_title(f), "~s")),
-                color=alt.Color("SURFACE:N", scale=alt.Scale(range=SERIES_PALETTE), legend=LEGEND()),
-                tooltip=["USER_NAME", "SURFACE", alt.Tooltip("sum(VALUE):Q", format=",.2f"), alt.Tooltip("sum(REQUESTS):Q", format=",.0f")])
-            show(_style(ch.properties(height=max(160, 30 * min(12, len(tot)) + 40))))
+            with card("People", f"Top 12 by AI spend, split by surface · {f.range_text}"):
+                show(chart_hbar(u, "USER_NAME", "VALUE", color="SURFACE", title=unit_title(f), fmt=",.2f"))
             st.caption("Snowflake Intelligence and REST API rows may show 0 credits where the source does not report them per user.")
+
+    page_sections("ail_section", {"Products": _s1, "Models": _s2, "People": _s3})
 
 
 # -----------------------------------------------------------------------------
@@ -2293,126 +2666,131 @@ def page_ai_legacy():
 # -----------------------------------------------------------------------------
 def page_platform():
     f = Filters()
-    t1, t2, t3, t4 = st.tabs(["Storage", "Serverless", "Containers", "Data transfer"])
-    with t1:
-        sd = load("VW_STORAGE_DAILY", f.fetch_start, f.end)
-        if sd.empty:
+    grain = grain_for(f.days)
+    sd = load("VW_STORAGE_DAILY", f.fetch_start, f.end)
+    sp = load("VW_SPCS_SERVICE_COSTS", f.start, f.end)
+    tr = load("VW_DATA_TRANSFER", f.start, f.end)
+    parts = []
+    for view, feature, name_col, cr_col in (
+            ("VW_SNOWPIPE_COSTS", "Snowpipe", "PIPE_NAME", "TOTAL_CREDITS"),
+            ("VW_CLUSTERING_COSTS", "Auto-clustering", "TABLE_NAME", "CLUSTERING_CREDITS"),
+            ("VW_MATERIALIZED_VIEW_COSTS", "Materialized views", "TABLE_NAME", "MV_CREDITS"),
+            ("VW_SEARCH_OPTIMIZATION_COSTS", "Search optimization", "TABLE_NAME", "SEARCH_OPT_CREDITS"),
+            ("VW_SERVERLESS_TASKS", "Serverless tasks", "TASK_NAME", "CREDITS_USED"),
+            ("VW_HIDDEN_WORKLOAD_COSTS", None, "OBJECT_NAME", "CREDITS_USED")):
+        d = load(view, f.start, f.end)
+        if d.empty or name_col not in d.columns or cr_col not in d.columns:
+            continue
+        feat = d["WORKLOAD_CATEGORY"].astype(str).str.replace("_", " ").str.capitalize() if feature is None else feature
+        parts.append(pd.DataFrame({"USAGE_DATE": d["USAGE_DATE"], "FEATURE": feat, "OBJECT": d[name_col].astype(str),
+                                   "CREDITS": pd.to_numeric(d[cr_col], errors="coerce").fillna(0)}))
+    sv = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["USAGE_DATE", "FEATURE", "OBJECT", "CREDITS"])
+    cur = between(sd, "USAGE_DATE", f.start, f.end)
+    last_day = cur["USAGE_DATE"].max() if not cur.empty else None
+    first_day = cur["USAGE_DATE"].min() if not cur.empty else None
+    now_gb = num(cur[cur["USAGE_DATE"] == last_day], "TOTAL_GB") if last_day is not None else 0.0
+    then_gb = num(cur[cur["USAGE_DATE"] == first_day], "TOTAL_GB") if first_day is not None else 0.0
+    fs_gb = num(cur[cur["USAGE_DATE"] == last_day], "FAILSAFE_GB") if last_day is not None else 0.0
+
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        kpi("Stored now", f"{now_gb / 1024:,.2f} TB" if now_gb else "—",
+            f"{pct_change(now_gb, then_gb):+.1f}% in period" if then_gb else None,
+            spark=cur.groupby("USAGE_DATE")["TOTAL_GB"].sum().values / 1024 if not cur.empty else None,
+            help=f"Latest daily snapshot. Estimated bill ${now_gb / 1024 * STORAGE_USD_PER_TB:,.0f}/month at "
+                 f"${STORAGE_USD_PER_TB:.0f} per TB-month on demand; {fs_gb / max(now_gb, 1e-9) * 100:.0f}% is fail-safe.")
+    with c2:
+        kpi("Serverless spend", money(sv["CREDITS"].sum(), f) if not sv.empty else "—",
+            spark=scale(sv.groupby("USAGE_DATE")["CREDITS"].sum().sort_index().values, f) if not sv.empty else None,
+            help="Snowpipe, clustering, materialized views, search optimization and serverless tasks. "
+                 "Billed to Snowflake-managed compute, never to a warehouse or a person.")
+    with c3:
+        kpi("Container spend", money(num(sp, "DAILY_CREDITS"), f) if not sp.empty else "—",
+            spark=scale(sp.groupby("USAGE_DATE")["DAILY_CREDITS"].sum().sort_index().values, f) if not sp.empty else None,
+            help="Snowpark Container Services compute pools, including the pool that runs this app.")
+    with c4:
+        kpi("Data transferred", f"{num(tr, 'GB_TRANSFERRED'):,.1f} GB" if not tr.empty else "—",
+            help="Cross-region and cross-cloud egress. Billed per GB in currency, not credits.")
+
+    def _storage():
+        if cur.empty:
             empty_for("VW_STORAGE_DAILY", f, "storage history")
-        else:
-            cur = between(sd, "USAGE_DATE", f.start, f.end)
-            last_day = cur["USAGE_DATE"].max()
-            first_day = cur["USAGE_DATE"].min()
-            now_gb = num(cur[cur["USAGE_DATE"] == last_day], "TOTAL_GB")
-            then_gb = num(cur[cur["USAGE_DATE"] == first_day], "TOTAL_GB")
-            fs_gb = num(cur[cur["USAGE_DATE"] == last_day], "FAILSAFE_GB")
-            un = load("VW_UNUSED_OBJECTS")
-            c1, c2, c3, c4 = st.columns(4)
-            with c1:
-                kpi("Stored now", f"{now_gb / 1024:,.2f} TB", f"{pct_change(now_gb, then_gb):+.1f}% in period" if then_gb else None,
-                    spark=cur.groupby("USAGE_DATE")["TOTAL_GB"].sum().values / 1024, help=f"Latest daily snapshot ({pd.Timestamp(last_day):%d %b}).")
-            with c2:
-                kpi("Est. storage bill", f"${now_gb / 1024 * STORAGE_USD_PER_TB:,.0f}/mo",
-                    help=f"At ${STORAGE_USD_PER_TB:.0f} per TB-month on-demand. Capacity contracts are cheaper.")
-            with c3:
-                kpi("Fail-safe", f"{fs_gb / max(now_gb, 1e-9) * 100:.0f}%", help="Share of storage you pay for but cannot query.")
-            with c4:
-                kpi("Unused 90+ days", f"{num(un, 'TOTAL_GB') / 1024:,.2f} TB", help="Tables with storage and no reads in 90 days.")
-            a, b = st.columns([1.4, 1], gap="medium")
-            with a:
-                section("Storage by database", "Daily snapshot, not a sum of days")
-                grain = grain_for(f.days)
-                d = cur.assign(BUCKET=bucket(cur["USAGE_DATE"], grain)).groupby(["BUCKET", "DATABASE_NAME"], as_index=False)["TOTAL_GB"].mean()
-                show(chart_stacked(d, "BUCKET", "TOTAL_GB", "DATABASE_NAME", grain, kind="area", height=260, y_title="GB"))
-            with b:
-                section("Largest tables by layer")
-                ts = load("VW_TABLE_STORAGE")
-                if ts.empty:
-                    empty_for("VW_TABLE_STORAGE")
-                else:
-                    top = ts.sort_values("TOTAL_GB", ascending=False).head(8)
-                    m = top.melt(id_vars="TABLE_NAME", value_vars=["ACTIVE_GB", "TIME_TRAVEL_GB", "FAILSAFE_GB", "CLONE_GB"], var_name="Layer", value_name="GB")
-                    m["Layer"] = m["Layer"].map({"ACTIVE_GB": "Active", "TIME_TRAVEL_GB": "Time travel", "FAILSAFE_GB": "Fail-safe", "CLONE_GB": "Clones"})
-                    ch = alt.Chart(m).mark_bar().encode(
-                        y=alt.Y("TABLE_NAME:N", sort=list(top["TABLE_NAME"]), axis=alt.Axis(title=None, ticks=False, domain=False, labelLimit=180)),
-                        x=alt.X("sum(GB):Q", axis=_axis("GB", "~s")),
-                        color=alt.Color("Layer:N", scale=alt.Scale(domain=["Active", "Time travel", "Fail-safe", "Clones"],
-                                                                   range=["#2f6fdf", "#8fb5f5", "#f0a020", "#a3adb8"]), legend=LEGEND()),
-                        tooltip=["TABLE_NAME", "Layer", alt.Tooltip("sum(GB):Q", format=",.1f")])
-                    show(_style(ch.properties(height=260)))
-            if not un.empty:
-                section("Unused tables", "No reads in ACCESS_HISTORY for 90 days")
+            return
+        un = load("VW_UNUSED_OBJECTS")
+        a, b = st.columns([1.4, 1], gap="medium")
+        with a, card("Storage by database", f"Average stored GB per {grain.lower()} · daily snapshots, not a sum"):
+            d = cur.assign(BUCKET=bucket(cur["USAGE_DATE"], grain)).groupby(["BUCKET", "DATABASE_NAME"], as_index=False)["TOTAL_GB"].mean()
+            show(chart_stacked(d, "BUCKET", "TOTAL_GB", "DATABASE_NAME", grain, kind="area", height=280, y_title="GB", value_fmt=",.1f"))
+        with b, card("Largest tables by layer", "Active data vs time travel, fail-safe and clones"):
+            ts = load("VW_TABLE_STORAGE")
+            if ts.empty:
+                empty_for("VW_TABLE_STORAGE")
+            else:
+                top = ts.sort_values("TOTAL_GB", ascending=False).head(8)
+                m = top.melt(id_vars="TABLE_NAME", value_vars=["ACTIVE_GB", "TIME_TRAVEL_GB", "FAILSAFE_GB", "CLONE_GB"], var_name="Layer", value_name="GB")
+                m["Layer"] = m["Layer"].map({"ACTIVE_GB": "Active", "TIME_TRAVEL_GB": "Time travel", "FAILSAFE_GB": "Fail-safe", "CLONE_GB": "Clones"})
+                show(chart_hbar(m, "TABLE_NAME", "GB", color="Layer", max_rows=8, fmt=",.1f", suffix=" GB",
+                                color_map={"Active": SERIES[0], "Time travel": SERIES[1], "Fail-safe": SERIES[2], "Clones": SERIES[3]}))
+        if not un.empty:
+            with card("Unused tables", f"No reads in ACCESS_HISTORY for 90 days · {num(un, 'TOTAL_GB') / 1024:,.2f} TB in total"):
                 un = un.assign(LAST_READ=pd.to_datetime(un["LAST_ACCESSED"]).dt.strftime("%d %b %Y").fillna("Never in 90 days"))
                 table(un.sort_values("TOTAL_GB", ascending=False)[["OBJECT_NAME", "TOTAL_GB", "FAILSAFE_GB", "DAYS_SINCE_ACCESS", "LAST_READ"]],
                       {"OBJECT_NAME": "Table", "TOTAL_GB": st.column_config.NumberColumn("GB", format="%.1f"),
                        "FAILSAFE_GB": st.column_config.NumberColumn("Fail-safe GB", format="%.1f"),
                        "DAYS_SINCE_ACCESS": st.column_config.NumberColumn("Days idle", format="%d"),
                        "LAST_READ": "Last read"})
-    with t2:
-        parts = []
-        for view, feature, name_col, cr_col in (
-                ("VW_SNOWPIPE_COSTS", "Snowpipe", "PIPE_NAME", "TOTAL_CREDITS"),
-                ("VW_CLUSTERING_COSTS", "Auto-clustering", "TABLE_NAME", "CLUSTERING_CREDITS"),
-                ("VW_MATERIALIZED_VIEW_COSTS", "Materialized views", "TABLE_NAME", "MV_CREDITS"),
-                ("VW_SEARCH_OPTIMIZATION_COSTS", "Search optimization", "TABLE_NAME", "SEARCH_OPT_CREDITS"),
-                ("VW_SERVERLESS_TASKS", "Serverless tasks", "TASK_NAME", "CREDITS_USED"),
-                ("VW_HIDDEN_WORKLOAD_COSTS", None, "OBJECT_NAME", "CREDITS_USED")):
-            d = load(view, f.start, f.end)
-            if d.empty or name_col not in d.columns or cr_col not in d.columns:
-                continue
-            feat = d["WORKLOAD_CATEGORY"].astype(str).str.replace("_", " ").str.capitalize() if feature is None else feature
-            parts.append(pd.DataFrame({"USAGE_DATE": d["USAGE_DATE"], "FEATURE": feat, "OBJECT": d[name_col].astype(str),
-                                       "CREDITS": pd.to_numeric(d[cr_col], errors="coerce").fillna(0)}))
-        if not parts:
+
+    def _serverless():
+        if sv.empty:
             empty("No serverless usage in this period", "Snowpipe, clustering, materialized views, search optimization and serverless tasks all returned no rows.")
         else:
-            sv = pd.concat(parts, ignore_index=True)
-            grain = grain_for(f.days)
-            kpi("Serverless spend", money(sv["CREDITS"].sum(), f), help="Billed to Snowflake-managed compute, never to a warehouse or a person.")
             a, b = st.columns([1.5, 1], gap="medium")
-            with a:
+            with a, card("Serverless spend by feature", f"{grain_word(grain)} credits · {f.range_text}"):
                 d = sv.assign(BUCKET=bucket(sv["USAGE_DATE"], grain)).groupby(["BUCKET", "FEATURE"], as_index=False)["CREDITS"].sum()
                 d["VALUE"] = scale(d["CREDITS"], f)
                 show(chart_stacked(d, "BUCKET", "VALUE", "FEATURE", grain, height=280, y_title=unit_title(f)))
-            with b:
+            with b, card("Top objects", "The 15 objects that cost the most"):
                 o = sv.groupby(["FEATURE", "OBJECT"], as_index=False)["CREDITS"].sum().sort_values("CREDITS", ascending=False).head(15)
                 o["Spend"] = scale(o["CREDITS"], f)
-                table(o[["OBJECT", "FEATURE", "Spend"]], {"OBJECT": "Object", "FEATURE": "Feature",
-                                                          "Spend": st.column_config.NumberColumn(format="$%.2f" if f.usd else "%.2f cr")}, height=300)
+                table(o[["OBJECT", "FEATURE", "Spend"]], {"OBJECT": "Object", "FEATURE": "Feature", "Spend": money_cfg(f)}, height=300)
         th = load("VW_TASK_HEALTH")
         if not th.empty:
-            section("Task health", "TASK_HISTORY, last 14 days")
-            th = th.assign(Health=np.where(th["STATE"].astype(str).eq("FAILED"), "Failing", "OK"))
-            table(th[["Health", "TASK_NAME", "STATE", "RUNS_14D", "AVG_RUNTIME_SEC", "LAST_FAILED"]].sort_values("Health"),
-                  {"TASK_NAME": "Task", "STATE": "State", "RUNS_14D": st.column_config.NumberColumn("Runs", format="%d"),
-                   "AVG_RUNTIME_SEC": st.column_config.NumberColumn("Avg seconds", format="%.0f"),
-                   "LAST_FAILED": st.column_config.DatetimeColumn("Last failure", format="D MMM, HH:mm")})
-    with t3:
-        sp = load("VW_SPCS_SERVICE_COSTS", f.start, f.end)
+            with card("Task health", "TASK_HISTORY, last 14 days. Failing tasks first"):
+                th = th.assign(Health=np.where(th["STATE"].astype(str).eq("FAILED"), "Failing", "OK"))
+                table(th[["Health", "TASK_NAME", "STATE", "RUNS_14D", "AVG_RUNTIME_SEC", "LAST_FAILED"]].sort_values("Health"),
+                      {"TASK_NAME": "Task", "STATE": "State", "RUNS_14D": st.column_config.NumberColumn("Runs", format="%d"),
+                       "AVG_RUNTIME_SEC": st.column_config.NumberColumn("Avg seconds", format="%.0f"),
+                       "LAST_FAILED": st.column_config.DatetimeColumn("Last failure", format="D MMM, HH:mm")})
+
+    def _containers():
         if sp.empty:
             empty_for("VW_SPCS_SERVICE_COSTS", f, "container usage")
-        else:
-            grain = grain_for(f.days)
-            kpi("Container spend", money(num(sp, "DAILY_CREDITS"), f), help="Snowpark Container Services compute pools, including the pool that runs this app.")
+            return
+        a, b = st.columns([1.5, 1], gap="medium")
+        with a, card("Container spend by compute pool", f"{grain_word(grain)} credits · {f.range_text}"):
             d = sp.assign(BUCKET=bucket(sp["USAGE_DATE"], grain)).groupby(["BUCKET", "COMPUTE_POOL_NAME"], as_index=False)["DAILY_CREDITS"].sum()
             d["VALUE"] = scale(d["DAILY_CREDITS"], f)
-            show(chart_stacked(d, "BUCKET", "VALUE", "COMPUTE_POOL_NAME", grain, height=240, y_title=unit_title(f)))
+            show(chart_stacked(d, "BUCKET", "VALUE", "COMPUTE_POOL_NAME", grain, height=260, y_title=unit_title(f)))
+        with b, card("Workloads", "Spend, active hours and monthly run-rate"):
             w = sp.groupby(["COMPUTE_POOL_NAME", "WORKLOAD_NAME"], as_index=False).agg(
                 Spend=("DAILY_CREDITS", "sum"), Hours=("ACTIVE_HOURS", "sum"), Days=("USAGE_DATE", "nunique"))
             w["Per month"] = w["Spend"] / w["Days"].clip(lower=1) * 30
             w[["Spend", "Per month"]] = scale(w[["Spend", "Per month"]], f)
-            fmt_ = "$%.2f" if f.usd else "%.2f cr"
-            table(w, {"COMPUTE_POOL_NAME": "Pool", "WORKLOAD_NAME": "Workload", "Spend": st.column_config.NumberColumn(format=fmt_),
+            table(w.drop(columns=["Days"]), {"COMPUTE_POOL_NAME": "Pool", "WORKLOAD_NAME": "Workload", "Spend": money_cfg(f),
                       "Hours": st.column_config.NumberColumn("Active hours", format="%d"),
-                      "Per month": st.column_config.NumberColumn("Run-rate / month", format=fmt_)})
-    with t4:
-        tr = load("VW_DATA_TRANSFER", f.start, f.end)
+                      "Per month": money_cfg(f, "Run-rate / month")})
+
+    def _transfer():
         if tr.empty:
             empty_for("VW_DATA_TRANSFER", f, "cross-region or cross-cloud transfer")
-        else:
-            tr = tr.assign(ROUTE=tr["SOURCE_REGION"].astype(str) + " → " + tr["TARGET_CLOUD"].astype(str) + " " + tr["TARGET_REGION"].astype(str))
-            g = tr.groupby(["ROUTE", "TRANSFER_TYPE"], as_index=False)["GB_TRANSFERRED"].sum()
-            show(chart_hbar(g, "ROUTE", "GB_TRANSFERRED", color="TRANSFER_TYPE", fmt=",.1f", title="GB transferred"))
-            st.caption("Egress is billed per GB in currency, not credits. Rates depend on the clouds and regions involved.")
+            return
+        with card("Data transferred by route", "GB moved across regions or clouds. Egress is billed per GB in currency, "
+                  "at rates that depend on the clouds and regions involved."):
+            t = tr.assign(ROUTE=tr["SOURCE_REGION"].astype(str) + " → " + tr["TARGET_CLOUD"].astype(str) + " " + tr["TARGET_REGION"].astype(str))
+            g = t.groupby(["ROUTE", "TRANSFER_TYPE"], as_index=False)["GB_TRANSFERRED"].sum()
+            show(chart_hbar(g, "ROUTE", "GB_TRANSFERRED", color="TRANSFER_TYPE", fmt=",.1f", suffix=" GB"))
+
+    page_sections("pl_section", {"Storage": _storage, "Serverless": _serverless, "Containers": _containers, "Data transfer": _transfer})
 
 
 # =============================================================================
@@ -2424,12 +2802,6 @@ from pathlib import Path
 
 SPEND_CLASSES = ("AI_SERVICE", "AI_COMPUTE")
 AGENT_PRODUCTS = ("Cortex Agents", "Snowflake Intelligence / CoWork")
-AI_PRODUCT_COLORS = {
-    "AI Functions": "#2f6fdf", "Document Processing": "#8fb5f5", "Cortex Agents": "#9b5de5",
-    "Snowflake Intelligence / CoWork": "#d1478a", "Cortex Code": "#14a38b", "Cortex Analyst": "#f0a020",
-    "Cortex Search": "#4c6a85", "AI Guardrails": "#b7791f", "AI Gateway": "#e4572e", "Fine-tuning": "#6aa84f",
-    "Provisioned Throughput": "#a3adb8", "Other": "#c9d2da",
-}
 CLASS_LABELS = {"AI_SERVICE": "AI service credits", "AI_COMPUTE": "Warehouse compute for AI"}
 SOURCE_LABELS = {"MAPPING_TABLE": "Mapping table", "QUERY_TAG_JSON": "Query tag (JSON)", "QUERY_TAG": "Query tag",
                  "OBJECT": "Agent / service name", "FALLBACK_PRODUCT_DEPARTMENT": "Not mapped"}
@@ -2440,11 +2812,11 @@ def _cr_cfg(f, label=None, digits=2):
 
 
 def _pct_cfg(label=None):
-    return st.column_config.TextColumn(label, width="small")
+    return st.column_config.TextColumn(label, width=64)
 
 
 def _share_cfg(label="Share"):
-    return st.column_config.ProgressColumn(label, format="%.0f%%", min_value=0, max_value=100)
+    return st.column_config.ProgressColumn(label, format="%.0f%%", min_value=0, max_value=100, width=80)
 
 
 def _top_other(df, dim, val, k=7):
@@ -2585,8 +2957,7 @@ def _ai_views_tab(f, read_status=True):
     with c4:
         kpi("Placeholders", f"{n_ph}", help="Sources not available in this account. They return no rows until Snowflake enables them.")
     a, b = st.columns([1.25, 1], gap="medium")
-    with a:
-        section("Every view", "Select a row to see its definition.")
+    with a, card("Every view", "Select a row to see its definition."):
         layer_pick = st.pills("Layer", sorted(cat["Layer"].unique()), selection_mode="multi", key="ai_v_layer",
                               label_visibility="collapsed")
         shown = cat[cat["Layer"].isin(layer_pick)] if layer_pick else cat
@@ -2600,12 +2971,11 @@ def _ai_views_tab(f, read_status=True):
                 picked = shown.iloc[rows_sel[0]]["View"]
         except Exception:
             picked = None
-    with b:
-        picked = picked or st.session_state.get("ai_v_last") or ("VW_AI_USAGE_FACT" if "VW_AI_USAGE_FACT" in names else names[0])
-        st.session_state["ai_v_last"] = picked
-        live = ai_view_ddl(picked, backend())
-        section(picked, ("Definition deployed in Snowflake (GET_DDL)" if live else f"Definition from {AI_SCRIPT_NAME}") +
-                f" · {ai_layer(picked)}")
+    picked = picked or st.session_state.get("ai_v_last") or ("VW_AI_USAGE_FACT" if "VW_AI_USAGE_FACT" in names else names[0])
+    st.session_state["ai_v_last"] = picked
+    live = ai_view_ddl(picked, backend())
+    with b, card(picked, ("Definition deployed in Snowflake (GET_DDL)" if live else f"Definition from {AI_SCRIPT_NAME}")
+                 + f" · {ai_layer(picked)}"):
         ddl = live or script.get(picked, ("", ""))[1]
         if ddl:
             try:
@@ -2622,28 +2992,28 @@ def _ai_views_tab(f, read_status=True):
                 st.caption(f"Live from {s.get('SOURCE_USED')}.")
     rl = load("VW_AI_REFRESH_LOG") if read_status else pd.DataFrame()
     if not rl.empty:
-        section("Refresh history", "REFRESH_AI_SPEND runs every 3 hours and re-loads the last 3 days")
-        rl = rl.assign(MESSAGE=rl["MESSAGE"].map(lambda v: txt(v)))
-        table(rl.sort_values("STARTED_AT", ascending=False).head(12)[["STARTED_AT", "STATUS", "MINUTES", "DAYS_BACK", "FACT_ROWS", "MESSAGE"]],
-              {"STARTED_AT": st.column_config.DatetimeColumn("Started", format="D MMM, HH:mm"), "STATUS": "Status",
-               "MINUTES": st.column_config.NumberColumn("Minutes", format="%.1f"),
-               "DAYS_BACK": st.column_config.NumberColumn("Days re-loaded", format="%d"),
-               "FACT_ROWS": st.column_config.NumberColumn("Rows", format="%d"), "MESSAGE": "Error"}, height=220)
-    section("Deploy or update the views")
-    d1, d2 = st.columns([1, 2], gap="medium")
-    with d1:
-        if text:
-            st.download_button(f"Download {AI_SCRIPT_NAME}", text, file_name=AI_SCRIPT_NAME, mime="text/plain",
-                               icon=":material/download:", use_container_width=True)
-        st.caption(f"{len(text.splitlines()):,} lines · {len(script)} views" if text else f"{AI_SCRIPT_NAME} is not bundled with the app.")
-    with d2:
-        md(st, f"1. Open the script in a Snowsight worksheet as ACCOUNTADMIN and choose **Run All**. It is safe to re-run.\n"
-               f"2. The script ends by loading a year of data into tables (a few minutes) and starting a task that "
-               f"refreshes them every 3 hours. The dashboard only reads those tables, so it stays fast.\n"
-               f"3. Set your credit price in `AI_CREDIT_PRICE` and add use-case rules to `AI_USE_CASE_MAP`. They apply "
-               f"from the next refresh, or right away with `CALL REFRESH_AI_SPEND(366, 35);`.\n"
-               f"4. Press **Refresh data** in the sidebar.\n\n"
-               f"The app stays read-only: it never runs DDL. Views are created in `{SCHEMA}`.")
+        with card("Refresh history", "REFRESH_AI_SPEND runs every 3 hours and re-loads the last 3 days"):
+            rl = rl.assign(MESSAGE=rl["MESSAGE"].map(lambda v: txt(v)))
+            table(rl.sort_values("STARTED_AT", ascending=False).head(12)[["STARTED_AT", "STATUS", "MINUTES", "DAYS_BACK", "FACT_ROWS", "MESSAGE"]],
+                  {"STARTED_AT": st.column_config.DatetimeColumn("Started", format="D MMM, HH:mm"), "STATUS": "Status",
+                   "MINUTES": st.column_config.NumberColumn("Minutes", format="%.1f"),
+                   "DAYS_BACK": st.column_config.NumberColumn("Days re-loaded", format="%d"),
+                   "FACT_ROWS": st.column_config.NumberColumn("Rows", format="%d"), "MESSAGE": "Error"}, height=220)
+    with card("Deploy or update the views", f"The app is read-only: you run the script, it reads the result from {SCHEMA}"):
+        d1, d2 = st.columns([1, 2], gap="medium")
+        with d1:
+            if text:
+                st.download_button(f"Download {AI_SCRIPT_NAME}", text, file_name=AI_SCRIPT_NAME, mime="text/plain",
+                                   icon=":material/download:", use_container_width=True)
+            st.caption(f"{len(text.splitlines()):,} lines · {len(script)} views" if text else f"{AI_SCRIPT_NAME} is not bundled with the app.")
+        with d2:
+            md(st, f"1. Open the script in a Snowsight worksheet as ACCOUNTADMIN and choose **Run All**. It is safe to re-run.\n"
+                   f"2. The script ends by loading a year of data into tables (a few minutes) and starting a task that "
+                   f"refreshes them every 3 hours. The dashboard only reads those tables, so it stays fast.\n"
+                   f"3. Set your credit price in `AI_CREDIT_PRICE` and add use-case rules to `AI_USE_CASE_MAP`. They apply "
+                   f"from the next refresh, or right away with `CALL REFRESH_AI_SPEND(366, 35);`.\n"
+                   f"4. Press **Refresh data** in the sidebar.\n\n"
+                   f"The app stays read-only: it never runs DDL. Views are created in `{SCHEMA}`.")
 
 
 # -----------------------------------------------------------------------------
@@ -2657,21 +3027,13 @@ def page_ai():
                    f"{QUERY_TIMEOUT_S} seconds. This happens with the first version of ai_spend_views.sql, which computed "
                    "everything live. Re-run the latest script once: it stores the results in tables that refresh "
                    "every 3 hours, and this page then loads in seconds.", icon=":material/speed:")
-        t1, t2 = st.tabs(["AI spend (basic)", "Views & setup"])
-        with t1:
-            page_ai_legacy()
-        with t2:
-            _ai_views_tab(f, read_status=False)
+        page_sections("ai_fb_section", {"AI spend (basic)": page_ai_legacy, "Views & setup": lambda: _ai_views_tab(f, read_status=False)})
         return
     if source_failed("VW_AI_APP_DAILY"):
         st.info("The AI spend views are not deployed in this account yet, so this page shows the basic AI view from metering. "
                 "Deploy them from the **Views & setup** tab to get use cases, teams, agents, models, query cost and the bill check.",
                 icon=":material/info:")
-        t1, t2 = st.tabs(["AI spend (basic)", "Views & setup"])
-        with t1:
-            page_ai_legacy()
-        with t2:
-            _ai_views_tab(f)
+        page_sections("ai_fb_section", {"AI spend (basic)": page_ai_legacy, "Views & setup": lambda: _ai_views_tab(f)})
         return
 
     if not daily.empty:  # group-by keys must never be missing, or rows silently drop out of totals
@@ -2689,7 +3051,7 @@ def page_ai():
     fc = load("VW_AI_MTD_FORECAST")
     rec = load("VW_AI_RECONCILIATION_DAILY", f.start, f.end)
 
-    c1, c2, c3, c4, c5 = st.columns(5)
+    c1, c2, c3, c5 = st.columns(4)
     with c1:
         sp = spend.groupby("USAGE_DATE")["AI_CREDITS"].sum().sort_index().values if not spend.empty else []
         kpi("AI spend", money(total, f), delta_text(total, ptotal, f), spark=scale(np.asarray(sp), f),
@@ -2707,11 +3069,6 @@ def page_ai():
     with c3:
         kpi("People using AI", f"{users}", delta_text(users, pusers, f) if f.compare else None, good_when="up",
             help="Distinct named users with AI spend. Search services and other unattributed spend are not counted here.")
-    with c4:
-        n_uc = spend["USE_CASE"].nunique() if not spend.empty else 0
-        mapped = num(spend[spend["USE_CASE_SOURCE"].ne("FALLBACK_PRODUCT_DEPARTMENT")], "AI_CREDITS") / total * 100 if total else 0
-        kpi("Use cases", f"{n_uc}", f"{mapped:.0f}% of spend identified", good_when="up",
-            help="Use cases come from AI_USE_CASE_MAP, JSON query tags, plain query tags, or the agent / service name.")
     with c5:
         if not rec.empty and num(rec, "METERED_CREDITS_USED") > 0:
             cov = num(rec, "ATTRIBUTED_AI_SERVICE_CREDITS") / num(rec, "METERED_CREDITS_USED") * 100
@@ -2735,9 +3092,7 @@ def page_ai():
         "Bill check": lambda: _ai_bill_tab(f, rec),
         "Views & setup": lambda: _ai_views_tab(f),
     }
-    pick = st.segmented_control("Section", list(sections), key="ai_section", default="Spend",
-                                label_visibility="collapsed") or "Spend"
-    sections[pick]()
+    page_sections("ai_section", sections)
 
 
 def _ai_refresh_note():
@@ -2782,11 +3137,7 @@ def _ai_alert_strip(f):
         for r in grow.head(1).itertuples(index=False):
             items.append(("Rising", f"<b>{r.USER_NAME}</b> is at {r.GROWTH_X:.1f}× their usual weekly AI spend "
                                      f"({money(r.CREDITS_LAST_7D, f)} in 7 days)."))
-    if items:
-        colors = {"Spike": ("#9a3412", "#fdeee5"), "New spend": ("#92400e", "#fdf3e2"),
-                  "New user": ("#1d4ed8", "#e6eefc"), "Rising": ("#92400e", "#fdf3e2")}
-        html = "".join(f"<div class='ci-alert'>{badge(k, *colors[k])}{t}</div>" for k, t in items[:4])
-        md(st, html, unsafe_allow_html=True)
+    attention([(status_badge(k), t) for k, t in items])
 
 
 def _ai_spend_tab(f, cur, spend, pspend):
@@ -2794,8 +3145,9 @@ def _ai_spend_tab(f, cur, spend, pspend):
         empty_for("VW_AI_APP_DAILY", f, "AI spend")
         return
     total_ = num(spend, "AI_CREDITS")
-    a, b = st.columns([1.55, 1], gap="medium")
-    with a:
+    a, b = st.columns([1.3, 1], gap="medium")
+    grain = grain_for(f.days)
+    with a, card(f"{grain_word(grain)} AI spend", f"Split by the dimension you pick · {f.range_text}"):
         split = st.segmented_control("Split by", ["Product", "Cost type", "Department", "Business unit", "Surface"],
                                      key="ai_split", default="Product", label_visibility="collapsed")
         dim = {"Product": "AI_PRODUCT", "Cost type": "COST_CLASS", "Department": "DEPARTMENT",
@@ -2806,11 +3158,9 @@ def _ai_spend_tab(f, cur, spend, pspend):
             d[dim] = d[dim].map(CLASS_LABELS).fillna(d[dim])
         d = d.assign(BUCKET=bucket(d["USAGE_DATE"], grain)).groupby(["BUCKET", dim], as_index=False)["AI_CREDITS"].sum()
         d["VALUE"] = scale(d["AI_CREDITS"], f)
-        section(f"{grain_word(grain)} AI spend")
-        show(chart_stacked(d, "BUCKET", "VALUE", dim, grain, colors=AI_PRODUCT_COLORS if dim == "AI_PRODUCT" else None,
-                           height=300, y_title=unit_title(f)))
-    with b:
-        section("By product", f"Against {f.prev_text}" if f.compare else None)
+        cmap = AI_PRODUCT_COLORS if dim == "AI_PRODUCT" else COST_CLASS_COLORS if dim == "COST_CLASS" else None
+        show(chart_stacked(d, "BUCKET", "VALUE", dim, grain, colors=cmap, height=300, y_title=unit_title(f)))
+    with b, card("By product", f"Spend, change against {f.prev_text}, and share" if f.compare else "Spend and share"):
         g = spend.groupby("AI_PRODUCT").agg(SPEND=("AI_CREDITS", "sum"))
         pg = pspend.groupby("AI_PRODUCT")["AI_CREDITS"].sum() if not pspend.empty else pd.Series(dtype=float)
         g["PREV"] = pg.reindex(g.index).fillna(0)
@@ -2820,7 +3170,7 @@ def _ai_spend_tab(f, cur, spend, pspend):
         for c in ("SPEND", "PREV"):
             g[c] = scale(g[c], f)
         table(g[["AI_PRODUCT", "SPEND", "CHANGE", "SHARE"]],
-              {"AI_PRODUCT": "Product", "SPEND": _cr_cfg(f, "Spend"), "CHANGE": _pct_cfg("Change"), "SHARE": _share_cfg()})
+              {"AI_PRODUCT": st.column_config.TextColumn("Product", width=150), "SPEND": _cr_cfg(f, "Spend"), "CHANGE": _pct_cfg("Change"), "SHARE": _share_cfg()})
         comp = num(spend[spend["COST_CLASS"].eq("AI_COMPUTE")], "AI_CREDITS")
         if comp > 0:
             st.caption(f"{money(comp, f)} ({comp / max(total_, 1e-9) * 100:.0f}%) of this is warehouse compute running AI SQL and agent tools.")
@@ -2853,12 +3203,12 @@ def _ai_use_case_tab(f, spend, pspend):
     g["SOURCE"] = g["SOURCE"].map(SOURCE_LABELS).fillna(g["SOURCE"])
     g = g.sort_values("SPEND", ascending=False).reset_index()
     g["SPEND"] = scale(g["SPEND"], f)
+    total_ = num(spend, "AI_CREDITS")
+    mapped = num(spend[spend["USE_CASE_SOURCE"].ne("FALLBACK_PRODUCT_DEPARTMENT")], "AI_CREDITS") / total_ * 100 if total_ else 0
     a, b = st.columns([1, 1.6], gap="medium")
-    with a:
-        section("Top use cases")
+    with a, card("Top use cases", f"{len(g)} use cases · {mapped:.0f}% of spend has a named use case · {f.range_text}"):
         show(chart_hbar(g.assign(V=g["SPEND"].round(2)), "USE_CASE", "V", max_rows=12, title=unit_title(f), fmt=",.2f"))
-    with b:
-        section("All use cases", "New in this period shows no change.")
+    with b, card("All use cases", "Spend, change and share. 'New' means nothing was spent in the previous period"):
         table(g[["USE_CASE", "BU", "SPEND", "CHANGE", "SHARE", "PRODUCTS", "PEOPLE", "REQUESTS", "SOURCE"]],
               {"USE_CASE": st.column_config.TextColumn("Use case", width="medium"), "BU": "Business unit",
                "SPEND": _cr_cfg(f, "Spend"), "CHANGE": _pct_cfg("Change"), "SHARE": _share_cfg(),
@@ -2879,13 +3229,11 @@ def _ai_people_tab(f, spend, pspend):
         empty_for("VW_AI_APP_DAILY", f, "AI spend")
         return
     a, b = st.columns([1, 1.7], gap="medium")
-    with a:
-        section("By department", "From user tags (AI_COST_CONFIG sets which tag)")
+    with a, card("By department", "From user tags (AI_COST_CONFIG sets which tag)"):
         dep = spend.groupby("DEPARTMENT", as_index=False)["AI_CREDITS"].sum()
         dep["V"] = scale(dep["AI_CREDITS"], f).round(2)
         show(chart_hbar(dep, "DEPARTMENT", "V", max_rows=12, title=unit_title(f), fmt=",.2f"))
-    with b:
-        section("People", "Named users only")
+    with b, card("People", "Named users only"):
         ua = _attributed(spend)
         if ua.empty:
             empty("No user-attributed AI spend", "Spend in this period came from services without a user, such as Cortex Search.")
@@ -2938,12 +3286,10 @@ def _ai_models_tab(f):
         kpi("Prompt cache hit", f"{cache:.0f}%", good_when="up",
             help="Share of input tokens served from cache. Agents and Cortex Code reuse long prompts; higher is cheaper.")
     a, b = st.columns([1, 1.8], gap="medium")
-    with a:
-        section("Spend by model")
+    with a, card("Spend by model"):
         bm = g.groupby("MODEL_NAME", as_index=False)["CREDITS"].sum().assign(V=lambda d: d["CREDITS"].round(2))
         show(chart_hbar(bm, "MODEL_NAME", "V", max_rows=10, title=unit_title(f), fmt=",.2f"))
-    with b:
-        section("Unit economics")
+    with b, card("Unit economics"):
         table(g[["MODEL_NAME", "AI_PRODUCT", "CALLS", "TOTAL_TOKENS", "CREDITS", "PER_1M", "PER_CALL", "CACHE", "OUT_IN", "SHARE"]],
               {"MODEL_NAME": "Model", "AI_PRODUCT": "Product", "CALLS": st.column_config.NumberColumn("Calls", format="%d"),
                "TOTAL_TOKENS": st.column_config.NumberColumn("Tokens", format="%d"), "CREDITS": _cr_cfg(f, "Spend"),
@@ -2984,33 +3330,27 @@ def _ai_agents_tab(f, spend, pspend):
         kpi("Per request", money(num(g, "TOTAL") / num(g, "REQ"), f) if num(g, "REQ") else "—",
             help="Average all-in cost of one agent request.")
     a, b = st.columns([1.4, 1], gap="medium")
-    with a:
-        grain = grain_for(f.days)
+    grain = grain_for(f.days)
+    with a, card(f"{grain_word(grain)} spend by agent", f"Model tokens plus SQL tools · {f.range_text}"):
         d = _top_other(a_, "AGENT", "AI_CREDITS", 6)
         d = d.assign(BUCKET=bucket(d["USAGE_DATE"], grain)).groupby(["BUCKET", "AGENT"], as_index=False)["AI_CREDITS"].sum()
         d["VALUE"] = scale(d["AI_CREDITS"], f)
-        section(f"{grain_word(grain)} spend by agent")
         show(chart_stacked(d, "BUCKET", "VALUE", "AGENT", grain, height=280, y_title=unit_title(f)))
-    with b:
-        section("Where the money goes", "Model tokens vs SQL tools")
+    with b, card("Where the money goes", "Model tokens vs SQL tools"):
         mm = g.melt(id_vars="AGENT", value_vars=["LLM", "TOOLS"], var_name="Part", value_name="C")
         mm["Part"] = mm["Part"].map({"LLM": "Model tokens", "TOOLS": "SQL tools (warehouse)"})
         mm["V"] = scale(mm["C"], f)
-        top = list(g["AGENT"].head(8))
-        ch = alt.Chart(mm[mm["AGENT"].isin(top)]).mark_bar(cornerRadiusEnd=2).encode(
-            y=alt.Y("AGENT:N", sort=top, axis=alt.Axis(title=None, ticks=False, domain=False, labelLimit=180)),
-            x=alt.X("sum(V):Q", axis=_axis(unit_title(f), "~s")),
-            color=alt.Color("Part:N", scale=alt.Scale(domain=["Model tokens", "SQL tools (warehouse)"], range=["#9b5de5", "#f0a020"]), legend=LEGEND()),
-            tooltip=["AGENT", "Part", alt.Tooltip("sum(V):Q", format=",.2f")])
-        show(_style(ch.properties(height=max(180, 44 * len(top) + 60))))
+        show(chart_hbar(mm, "AGENT", "V", color="Part", max_rows=8, title=unit_title(f), fmt=",.2f",
+                        color_map={"Model tokens": SERIES[0], "SQL tools (warehouse)": SERIES[1]}))
     for c in ("LLM", "TOOLS", "TOTAL", "PER_REQ"):
         g[c] = scale(g[c], f)
-    table(g[["AGENT", "PRODUCT", "TOTAL", "CHANGE", "LLM", "TOOLS", "TOOL_SHARE", "REQ", "PER_REQ", "PEOPLE", "DEPT", "LAST"]],
-          {"AGENT": "Agent", "PRODUCT": "Product", "TOTAL": _cr_cfg(f, "Spend"), "CHANGE": _pct_cfg("Change"),
-           "LLM": _cr_cfg(f, "Model"), "TOOLS": _cr_cfg(f, "SQL tools"), "TOOL_SHARE": st.column_config.NumberColumn("Tools %", format="%.0f%%"),
-           "REQ": st.column_config.NumberColumn("Requests", format="%d"), "PER_REQ": _cr_cfg(f, "Per request", 4),
-           "PEOPLE": st.column_config.NumberColumn("People", format="%d"), "DEPT": "Main department",
-           "LAST": st.column_config.DateColumn("Last used", format="D MMM YYYY")})
+    with card("Agent scorecard", "All-in cost per agent: model tokens, SQL tools, requests and unit cost"):
+        table(g[["AGENT", "PRODUCT", "TOTAL", "CHANGE", "LLM", "TOOLS", "TOOL_SHARE", "REQ", "PER_REQ", "PEOPLE", "DEPT", "LAST"]],
+              {"AGENT": "Agent", "PRODUCT": "Product", "TOTAL": _cr_cfg(f, "Spend"), "CHANGE": _pct_cfg("Change"),
+               "LLM": _cr_cfg(f, "Model"), "TOOLS": _cr_cfg(f, "SQL tools"), "TOOL_SHARE": st.column_config.NumberColumn("Tools %", format="%.0f%%"),
+               "REQ": st.column_config.NumberColumn("Requests", format="%d"), "PER_REQ": _cr_cfg(f, "Per request", 4),
+               "PEOPLE": st.column_config.NumberColumn("People", format="%d"), "DEPT": "Main department",
+               "LAST": st.column_config.DateColumn("Last used", format="D MMM YYYY")})
 
 
 def _ai_code_tab(f, spend, pspend):
@@ -3031,14 +3371,12 @@ def _ai_code_tab(f, spend, pspend):
     with c4:
         kpi("Requests", _compact(num(c_, "REQUESTS")))
     a, b = st.columns([1.3, 1], gap="medium")
-    with a:
-        grain = grain_for(f.days)
+    grain = grain_for(f.days)
+    with a, card(f"{grain_word(grain)} spend by surface", f"Snowsight, CLI and desktop · {f.range_text}"):
         d = c_.assign(BUCKET=bucket(c_["USAGE_DATE"], grain)).groupby(["BUCKET", "SURFACE"], as_index=False)["AI_CREDITS"].sum()
         d["VALUE"] = scale(d["AI_CREDITS"], f)
-        section(f"{grain_word(grain)} spend by surface")
         show(chart_stacked(d, "BUCKET", "VALUE", "SURFACE", grain, height=260, y_title=unit_title(f)))
-    with b:
-        section("Developers, last 30 days")
+    with b, card("Developers", "Last 30 days, by spend"):
         cu = load("VW_AI_CORTEX_CODE_USERS")
         if cu.empty:
             empty_for("VW_AI_CORTEX_CODE_USERS")
@@ -3060,15 +3398,16 @@ def _ai_queries_tab(f):
     shown = q.copy()
     for c in ("AI_CREDITS", "WAREHOUSE_CREDITS", "TOTAL_CREDITS"):
         shown[c] = scale(shown[c], f)
-    section("Most expensive AI queries", "AI credits plus the warehouse credits of the same query. Select one for its SQL.")
-    ev = table(shown[["FIRST_SEEN", "USER_NAME", "USE_CASE", "FUNCTIONS", "MODELS", "TOTAL_CREDITS", "AI_CREDITS",
-                      "WAREHOUSE_CREDITS", "WH_SHARE", "WAREHOUSE_NAME", "ELAPSED_SECONDS"]],
-               {"FIRST_SEEN": st.column_config.DatetimeColumn("When", format="D MMM, HH:mm"), "USER_NAME": "User",
-                "USE_CASE": "Use case", "FUNCTIONS": "Functions", "MODELS": "Model", "TOTAL_CREDITS": _cr_cfg(f, "Total", 3),
-                "AI_CREDITS": _cr_cfg(f, "AI", 3), "WAREHOUSE_CREDITS": _cr_cfg(f, "Warehouse", 3),
-                "WH_SHARE": st.column_config.NumberColumn("Warehouse %", format="%.0f%%"), "WAREHOUSE_NAME": "Warehouse",
-                "ELAPSED_SECONDS": st.column_config.NumberColumn("Seconds", format="%.0f")},
-               height=360, key="ai_q_table", select=True)
+    with card("Most expensive AI queries", f"AI credits plus the warehouse credits of the same query · {f.range_text}. "
+              "Select a row to see its SQL."):
+        ev = table(shown[["FIRST_SEEN", "USER_NAME", "USE_CASE", "FUNCTIONS", "MODELS", "TOTAL_CREDITS", "AI_CREDITS",
+                        "WAREHOUSE_CREDITS", "WH_SHARE", "WAREHOUSE_NAME", "ELAPSED_SECONDS"]],
+                 {"FIRST_SEEN": st.column_config.DatetimeColumn("When", format="D MMM, HH:mm"), "USER_NAME": "User",
+                  "USE_CASE": "Use case", "FUNCTIONS": "Functions", "MODELS": "Model", "TOTAL_CREDITS": _cr_cfg(f, "Total", 3),
+                  "AI_CREDITS": _cr_cfg(f, "AI", 3), "WAREHOUSE_CREDITS": _cr_cfg(f, "Warehouse", 3),
+                  "WH_SHARE": st.column_config.NumberColumn("Warehouse %", format="%.0f%%"), "WAREHOUSE_NAME": "Warehouse",
+                  "ELAPSED_SECONDS": st.column_config.NumberColumn("Seconds", format="%.0f")},
+                 height=360, key="ai_q_table", select=True)
     try:
         sel = ev.selection.rows if ev is not None else []
     except Exception:
@@ -3086,8 +3425,8 @@ def _ai_alerts_tab(f):
     an = load("VW_AI_DAILY_ANOMALIES", f.start, f.end)
     ru = load("VW_AI_NEW_AND_RISING_USERS")
     a, b = st.columns([1.4, 1], gap="medium")
-    with a:
-        section("Daily spend against its 28-day baseline")
+    with a, card("Daily spend against its 28-day baseline", "Pick a product. Red days are spikes, amber days are new spend; "
+                 "the line is the average of the previous 28 days"):
         if an.empty:
             empty_for("VW_AI_DAILY_ANOMALIES", f, "AI spend")
         else:
@@ -3103,16 +3442,7 @@ def _ai_alerts_tab(f):
             x["V"], x["B"] = scale(x["CREDITS"], f), scale(x["BASELINE_AVG"], f)
             x["FLAG"] = np.where(x["IS_SPIKE"].fillna(False).astype(bool), "Spike",
                                  np.where(x["IS_NEW_SPEND"].fillna(False).astype(bool), "New spend", "Normal"))
-            bars = alt.Chart(x).mark_bar(cornerRadiusTopLeft=2, cornerRadiusTopRight=2).encode(
-                x=alt.X("yearmonthdate(USAGE_DATE):O", axis=alt.Axis(title=None, format="%d %b", labelAngle=0, labelOverlap=True,
-                                                                      labelColor=MUTED, ticks=False, domain=False)),
-                y=alt.Y("V:Q", axis=_axis(unit_title(f), "~s")),
-                color=alt.Color("FLAG:N", scale=alt.Scale(domain=["Normal", "Spike", "New spend"], range=["#9fb7d9", BAD, WARN]), legend=LEGEND()),
-                tooltip=[alt.Tooltip("USAGE_DATE:T", format="%d %b %Y"), alt.Tooltip("V:Q", title="Spend", format=",.2f"),
-                         alt.Tooltip("B:Q", title="28-day average", format=",.2f"), alt.Tooltip("Z_SCORE:Q", format=".1f"), "FLAG"])
-            line = alt.Chart(x).mark_line(color=INK, strokeDash=[4, 3], strokeWidth=1.6).encode(
-                x="yearmonthdate(USAGE_DATE):O", y="B:Q")
-            show(_style((bars + line).properties(height=260)))
+            show(chart_flagged_bars(x, "USAGE_DATE", "V", "FLAG", baseline="B", height=260, y_title=unit_title(f)))
             if not flagged.empty:
                 fl = flagged.sort_values("USAGE_DATE", ascending=False).assign(
                     KIND=lambda d: np.where(d["IS_SPIKE"].fillna(False).astype(bool), "Spike",
@@ -3123,8 +3453,7 @@ def _ai_alerts_tab(f):
                        "V": _cr_cfg(f, "Spend"), "B": _cr_cfg(f, "28-day average"), "Z_SCORE": st.column_config.NumberColumn("z", format="%.1f")})
             else:
                 st.caption("No spikes, new spend or drops in this period.")
-    with b:
-        section("New and rising users", "Last 7 days against the 4 weeks before")
+    with b, card("New and rising users", "Spend in the last 7 days against each person's previous 4-week average"):
         if ru.empty:
             empty_for("VW_AI_NEW_AND_RISING_USERS")
         else:
@@ -3160,22 +3489,24 @@ def _ai_bill_tab(f, rec):
         x["Series"] = x["Series"].map({"METERED_CREDITS_USED": "Billed (metering)", "ATTRIBUTED_AI_SERVICE_CREDITS": "Found in usage views",
                                        "USER_AI_USAGE_CREDITS": "Snowflake per-user view"})
         x["V"] = scale(x["C"], f)
-        section("Daily: billed vs explained", "The last 2 days can be incomplete")
-        show(chart_stacked(x, "USAGE_DATE", "V", "Series", grain_for(f.days), kind="line", height=240, y_title=unit_title(f),
-                           colors={"Billed (metering)": INK, "Found in usage views": ACCENT, "Snowflake per-user view": "#14a38b"}))
-    section("Sources", "Which ACCOUNT_USAGE views fed the model at the last deploy")
+        with card("Billed vs explained, per day", "Hover for all three numbers on one day. The last 2 days can be incomplete"):
+            show(chart_lines(x, "USAGE_DATE", "V", "Series", "Day", height=250, y_title=unit_title(f),
+                             colors={"Billed (metering)": INK2, "Found in usage views": SERIES[0], "Snowflake per-user view": SERIES[2]},
+                             order=["Billed (metering)", "Found in usage views", "Snowflake per-user view"],
+                             dashed=("Snowflake per-user view",)))
     s = load("VW_AI_SOURCE_STATUS")
     if s.empty:
         empty_for("VW_AI_SOURCE_STATUS")
     else:
-        s = s.assign(STATE=s["STATUS"].map({"LIVE": "Live", "PLACEHOLDER": "Placeholder"}).fillna(s["STATUS"]),
-                     C=lambda d: scale(d["COUNTED_CREDITS"], f)).sort_values(["STATUS", "TARGET_VIEW"], ascending=[False, True])
-        table(s[["TARGET_VIEW", "STATE", "SOURCE_USED", "ROW_COUNT", "FIRST_ROW", "LAST_ROW", "HOURS_SINCE_LAST_ROW", "C", "MESSAGE"]],
-              {"TARGET_VIEW": "View", "STATE": "State", "SOURCE_USED": "ACCOUNT_USAGE source",
-               "ROW_COUNT": st.column_config.NumberColumn("Rows", format="%d"),
-               "FIRST_ROW": st.column_config.DateColumn("From", format="D MMM YYYY"), "LAST_ROW": st.column_config.DatetimeColumn("Latest", format="D MMM, HH:mm"),
-               "HOURS_SINCE_LAST_ROW": st.column_config.NumberColumn("Hours behind", format="%.1f"), "C": _cr_cfg(f, "Counted (all time)"),
-               "MESSAGE": st.column_config.TextColumn("Why it is a placeholder", width="large")}, height=320)
+        with card("Sources", "Which ACCOUNT_USAGE views fed the model at the last refresh, and how far behind each one is"):
+            s = s.assign(STATE=s["STATUS"].map({"LIVE": "Live", "PLACEHOLDER": "Placeholder"}).fillna(s["STATUS"]),
+                         C=lambda d: scale(d["COUNTED_CREDITS"], f)).sort_values(["STATUS", "TARGET_VIEW"], ascending=[False, True])
+            table(s[["TARGET_VIEW", "STATE", "SOURCE_USED", "ROW_COUNT", "FIRST_ROW", "LAST_ROW", "HOURS_SINCE_LAST_ROW", "C", "MESSAGE"]],
+                  {"TARGET_VIEW": "View", "STATE": "State", "SOURCE_USED": "ACCOUNT_USAGE source",
+                   "ROW_COUNT": st.column_config.NumberColumn("Rows", format="%d"),
+                   "FIRST_ROW": st.column_config.DateColumn("From", format="D MMM YYYY"), "LAST_ROW": st.column_config.DatetimeColumn("Latest", format="D MMM, HH:mm"),
+                   "HOURS_SINCE_LAST_ROW": st.column_config.NumberColumn("Hours behind", format="%.1f"), "C": _cr_cfg(f, "Counted (all time)"),
+                   "MESSAGE": st.column_config.TextColumn("Why it is a placeholder", width="large")}, height=320)
 
 
 # -----------------------------------------------------------------------------
@@ -3207,92 +3538,90 @@ def page_budget():
         b = guard[guard["GUARDRAIL_TYPE"].astype(str).eq("BUDGET")]
         if not b.empty and pd.notna(b["CREDIT_QUOTA"].iloc[0]):
             sf_budget = float(b["CREDIT_QUOTA"].iloc[0])
-    with st.container(border=True):
-        a, b = st.columns([3, 1.3], vertical_alignment="bottom")
-        md(a, f"<div class='ci-h'>{ms:%B %Y}</div><div class='ci-note'>Budget "
-                   + (f"from Snowflake budget <b>{guard[guard['GUARDRAIL_TYPE'].astype(str).eq('BUDGET')]['NAME'].iloc[0]}</b>, "
-                      "editable for what-if" if sf_budget else "not set in Snowflake. Enter one to track against it")
-                   + ".</div>", unsafe_allow_html=True)
-        budget = b.number_input("Monthly budget (credits)", min_value=0.0, step=50.0,
-                                value=float(st.session_state.get("budget_override") or sf_budget or 0.0), key="budget_input")
-        st.session_state["budget_override"] = budget or None
-        c1, c2, c3, c4 = st.columns(4)
-        with c1:
-            kpi("Month to date", money(mtd, f), f"{pct_change(mtd, same_days_last):+.1f}% vs same days last month" if same_days_last else None,
-                spark=scale(this_month.values, f), help="Complete days only. Today is still being metered.")
-        with c2:
-            kpi("Forecast for month end", money(forecast, f) if forecast is not None else "—",
-                f"{money(forecast - spread, f)} – {money(forecast + spread, f)}" if forecast is not None and spread else None,
-                help="Spend so far plus the last 7 days' average for each remaining day. The range is an 80% band "
-                     "assuming daily spend varies like the last 14 days.")
-        with c3:
-            used = mtd / budget * 100 if budget else None
-            kpi("Budget used", f"{used:.0f}%" if used is not None else "—",
-                f"{(today.day - 1) / dim * 100:.0f}% of the month gone" if used is not None else None, good_when="down")
-        with c4:
-            if budget and pace:
-                left = budget - mtd
-                runway = None if left <= 0 else today + timedelta(days=int(left / pace))
-                if left <= 0:
-                    kpi("Budget runs out", "Already over", f"by {money(-left, f)}")
-                elif runway and runway <= ms.replace(day=dim):
-                    kpi("Budget runs out", f"{runway:%d %b}", f"{(ms.replace(day=dim) - runway).days} days before month end")
-                else:
-                    kpi("Budget runs out", "Not this month", f"{money(budget - forecast, f)} headroom" if forecast else None, good_when="up")
+    a, b = st.columns([3, 1.3], vertical_alignment="bottom")
+    bname = guard[guard['GUARDRAIL_TYPE'].astype(str).eq('BUDGET')]['NAME'].iloc[0] if sf_budget else None
+    md(a, f"<div class='ci-h' style='font-size:1.15rem'>{ms:%B %Y}</div><div class='ci-note'>Budget "
+          + (f"from Snowflake budget <b>{bname}</b>, editable for what-if" if sf_budget else "not set in Snowflake. Enter one to track against it")
+          + ".</div>", unsafe_allow_html=True)
+    budget = b.number_input("Monthly budget (credits)", min_value=0.0, step=50.0,
+                            value=float(st.session_state.get("budget_override") or sf_budget or 0.0), key="budget_input")
+    st.session_state["budget_override"] = budget or None
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        kpi("Month to date", money(mtd, f), f"{pct_change(mtd, same_days_last):+.1f}% vs same days last month" if same_days_last else None,
+            spark=scale(this_month.values, f), help="Complete days only. Today is still being metered.")
+    with c2:
+        kpi("Forecast for month end", money(forecast, f) if forecast is not None else "—",
+            f"{money(forecast - spread, f)} – {money(forecast + spread, f)}" if forecast is not None and spread else None,
+            help="Spend so far plus the last 7 days' average for each remaining day. The range is an 80% band "
+                 "assuming daily spend varies like the last 14 days.")
+    with c3:
+        used = mtd / budget * 100 if budget else None
+        kpi("Budget used", f"{used:.0f}%" if used is not None else "—",
+            f"{(today.day - 1) / dim * 100:.0f}% of the month gone" if used is not None else None, good_when="down")
+    with c4:
+        if budget and pace:
+            left = budget - mtd
+            runway = None if left <= 0 else today + timedelta(days=int(left / pace))
+            if left <= 0:
+                kpi("Budget runs out", "Already over", f"by {money(-left, f)}")
+            elif runway and runway <= ms.replace(day=dim):
+                kpi("Budget runs out", f"{runway:%d %b}", f"{(ms.replace(day=dim) - runway).days} days before month end")
             else:
-                kpi("Budget runs out", "—", help="Set a monthly budget to see when it runs out at the current pace.")
-        days = pd.date_range(pd.Timestamp(ms), periods=dim, freq="D")
-        actual = this_month.reindex(days[days < pd.Timestamp(today)]).fillna(0).cumsum()
-        series = [pd.DataFrame({"DAY": actual.index, "VALUE": scale(actual.values, f), "Series": "This month"})]
-        lm = last_month.copy()
-        lm.index = [pd.Timestamp(ms) + pd.Timedelta(days=d.day - 1) for d in lm.index]
-        lm = lm[lm.index < pd.Timestamp(ms) + pd.Timedelta(days=dim)].cumsum()
-        series.append(pd.DataFrame({"DAY": lm.index, "VALUE": scale(lm.values, f), "Series": f"{last_ms:%B}"}))
-        band = None
-        if forecast is not None:
-            start_v = float(actual.iloc[-1]) if len(actual) else 0.0
-            start_d = actual.index[-1] if len(actual) else pd.Timestamp(ms) - pd.Timedelta(days=1)
-            proj_days = pd.date_range(start_d, pd.Timestamp(ms) + pd.Timedelta(days=dim - 1), freq="D")
-            k = np.arange(len(proj_days))
-            mid = start_v + pace * k
-            sp = 1.28 * sd * np.sqrt(k)
-            series.append(pd.DataFrame({"DAY": proj_days, "VALUE": scale(mid, f), "Series": "Forecast"}))
-            band = pd.DataFrame({"DAY": proj_days, "LO": scale(mid - sp, f), "HI": scale(mid + sp, f)})
-        data = pd.concat(series, ignore_index=True)
-        dom = ["This month", f"{last_ms:%B}", "Forecast"]
-        line = alt.Chart(data).mark_line(strokeWidth=2.4).encode(
-            x=alt.X("DAY:T", axis=_axis(None, "%d %b", grid=False)),
-            y=alt.Y("VALUE:Q", axis=_axis(f"Cumulative {unit_title(f).lower()}", "~s")),
-            color=alt.Color("Series:N", scale=alt.Scale(domain=dom, range=[ACCENT, "#b6bfc9", ACCENT]), legend=LEGEND()),
-            strokeDash=alt.StrokeDash("Series:N", scale=alt.Scale(domain=dom, range=[[1, 0], [3, 3], [6, 4]]), legend=None),
-            tooltip=[alt.Tooltip("DAY:T", format="%d %b"), "Series:N", alt.Tooltip("VALUE:Q", format=",.1f")])
-        layers = [line]
-        if band is not None and spread:
-            layers.insert(0, alt.Chart(band).mark_area(opacity=.15, color=ACCENT).encode(x="DAY:T", y="LO:Q", y2="HI:Q"))
-        if budget:
-            layers.append(alt.Chart(pd.DataFrame({"B": [scale(budget, f)]})).mark_rule(color=BAD, strokeDash=[4, 3], strokeWidth=1.6)
-                          .encode(y="B:Q", tooltip=[alt.Tooltip("B:Q", title="Budget", format=",.0f")]))
-        show(_style(alt.layer(*layers).properties(height=300)))
+                kpi("Budget runs out", "Not this month", f"{money(budget - forecast, f)} headroom" if forecast else None, good_when="up")
+        else:
+            kpi("Budget runs out", "—", help="Set a monthly budget to see when it runs out at the current pace.")
+    days = pd.date_range(pd.Timestamp(ms), periods=dim, freq="D")
+    actual = this_month.reindex(days[days < pd.Timestamp(today)]).fillna(0).cumsum()
+    lm_name = f"{last_ms:%B}"
+    series = [pd.DataFrame({"DAY": actual.index, "VALUE": scale(actual.values, f), "Series": "This month"})]
+    lm = last_month.copy()
+    lm.index = [pd.Timestamp(ms) + pd.Timedelta(days=d.day - 1) for d in lm.index]
+    lm = lm[lm.index < pd.Timestamp(ms) + pd.Timedelta(days=dim)].cumsum()
+    series.append(pd.DataFrame({"DAY": lm.index, "VALUE": scale(lm.values, f), "Series": lm_name}))
+    before, after = [], []
+    if forecast is not None:
+        start_v = float(actual.iloc[-1]) if len(actual) else 0.0
+        start_d = actual.index[-1] if len(actual) else pd.Timestamp(ms) - pd.Timedelta(days=1)
+        proj_days = pd.date_range(start_d, pd.Timestamp(ms) + pd.Timedelta(days=dim - 1), freq="D")
+        k = np.arange(len(proj_days))
+        mid = start_v + pace * k
+        sp_ = 1.28 * sd * np.sqrt(k)
+        series.append(pd.DataFrame({"DAY": proj_days, "VALUE": scale(mid, f), "Series": "Forecast"}))
+        if spread:
+            band = pd.DataFrame({"DAY": proj_days, "LO": scale(mid - sp_, f), "HI": scale(mid + sp_, f)})
+            before.append(alt.Chart(band).mark_area(opacity=.1, color=SERIES[0]).encode(x="DAY:T", y="LO:Q", y2="HI:Q"))
+    if budget:
+        bdf = pd.DataFrame({"B": [scale(budget, f)], "L": [f"Budget {money(budget, f)}"], "DAY": [pd.Timestamp(ms)]})
+        after.append(alt.Chart(bdf).mark_rule(color=STATUS["critical"], strokeWidth=1.5).encode(
+            y="B:Q", tooltip=[alt.Tooltip("B:Q", title="Budget", format=",.0f")]))
+        after.append(alt.Chart(bdf).mark_text(align="left", dx=4, dy=-7, color=BAD, fontSize=11, fontWeight=600).encode(
+            x="DAY:T", y="B:Q", text="L:N"))
+    data = pd.concat(series, ignore_index=True)
+    with card("Cumulative spend this month", f"Against {lm_name} and the forecast · shaded band is the 80% range"
+              + (" · red line is the budget" if budget else "")):
+        show(chart_lines(data, "DAY", "VALUE", "Series", "Day", colors={"This month": SERIES[0], lm_name: INK3, "Forecast": SERIES[0]},
+                         order=["This month", lm_name, "Forecast"], height=300, y_title=f"Cumulative {unit_title(f).lower()}",
+                         value_fmt=",.1f", dashed=("Forecast",), before=before, after=after))
     a, b = st.columns(2, gap="medium")
     with a:
-        with st.container(border=True):
-            section("Cost spikes", f"Warehouse days more than 2 standard deviations from their 14-day baseline · {f.range_text}")
+        with card("Cost spikes", f"Warehouse days more than 2 standard deviations from their 14-day baseline · {f.range_text}"):
             an = load("VW_COST_ANOMALIES", f.start, f.end)
             if an.empty:
                 empty_for("VW_COST_ANOMALIES", f, "anomaly scores")
             else:
                 flag = an[an["ANOMALY_FLAG"].astype(str).isin(["SPIKE", "DROP"])]
                 pts = an.assign(VALUE=scale(an["DAILY_CREDITS"], f))
-                base_ = alt.Chart(pts).mark_line(strokeWidth=1.4, opacity=.55).encode(
-                    x=alt.X("USAGE_DATE:T", axis=_axis(None, "%d %b", grid=False)),
-                    y=alt.Y("VALUE:Q", axis=_axis(unit_title(f), "~s")),
-                    color=alt.Color("WAREHOUSE_NAME:N", scale=alt.Scale(range=SERIES_PALETTE), legend=LEGEND(columns=3)))
+                pts["USAGE_DATE"] = pd.to_datetime(pts["USAGE_DATE"])
                 dots = alt.Chart(pts[pts["ANOMALY_FLAG"].astype(str).isin(["SPIKE", "DROP"])]).mark_point(
-                    filled=True, size=90, color=BAD, stroke="white").encode(
-                    x="USAGE_DATE:T", y="VALUE:Q", shape=alt.Shape("ANOMALY_FLAG:N", legend=None),
-                    tooltip=["WAREHOUSE_NAME", alt.Tooltip("USAGE_DATE:T", format="%d %b"), "ANOMALY_FLAG",
-                             alt.Tooltip("VALUE:Q", format=",.2f"), alt.Tooltip("Z_SCORE:Q", format=".1f")])
-                show(_style((base_ + dots).properties(height=230)))
+                    filled=True, size=110, color=STATUS["critical"], stroke=SURFACE, strokeWidth=2, opacity=1).encode(
+                    x="USAGE_DATE:T", y="VALUE:Q", shape=alt.Shape("ANOMALY_FLAG:N", legend=None,
+                                                                    scale=alt.Scale(domain=["SPIKE", "DROP"], range=["triangle-up", "triangle-down"])),
+                    tooltip=[alt.Tooltip("ANOMALY_FLAG:N", title="Signal"), "WAREHOUSE_NAME",
+                             alt.Tooltip("USAGE_DATE:T", format="%a %d %b"), alt.Tooltip("VALUE:Q", format=",.2f"),
+                             alt.Tooltip("Z_SCORE:Q", title="σ", format=".1f")])
+                show(chart_lines(pts, "USAGE_DATE", "VALUE", "WAREHOUSE_NAME", "Day", height=240, y_title=unit_title(f),
+                                 after=[dots]))
                 if len(flag):
                     t = flag.sort_values("Z_SCORE", key=lambda s: s.abs(), ascending=False)
                     table(t[["USAGE_DATE", "WAREHOUSE_NAME", "ANOMALY_FLAG", "DAILY_CREDITS", "AVG_14D", "Z_SCORE"]],
@@ -3303,8 +3632,7 @@ def page_budget():
                 else:
                     st.caption("No spikes or drops in this period.")
     with b:
-        with st.container(border=True):
-            section("Guardrails", "Snowflake budgets and resource monitors")
+        with card("Guardrails", "Snowflake budgets and resource monitors"):
             if guard.empty:
                 empty_for("VW_GOVERNANCE_GUARDRAILS")
             else:
@@ -3319,7 +3647,7 @@ def page_budget():
             if not vel.empty:
                 latest = vel.sort_values("USAGE_DATE").groupby("SERVICE_TYPE").tail(1)
                 hot = latest[~latest["DRIFT_STATUS"].astype(str).isin(["STABLE"])]
-                section("Accelerating services", "Latest day vs each service's own 7-day average")
+                md(st, "<div class='ci-kicker'>Accelerating services · latest day vs its 7-day average</div>", unsafe_allow_html=True)
                 if hot.empty:
                     st.caption("Every service is running at its usual pace.")
                 else:
@@ -3362,8 +3690,7 @@ def page_access():
     with c4:
         kpi("Failed logins", f"{int(failed):,}", help=f"LOGIN_HISTORY · {f.range_text}")
     a, b = st.columns([1.5, 1], gap="medium")
-    with a:
-        section("Accounts", "Current state, not affected by the date range")
+    with a, card("Accounts", "Current state, not affected by the date range"):
         pick = st.pills("Status", ["All", "Needs review", "Active"], default="Needs review", key="acc_filter") or "All"
         view = u if pick == "All" else u[stale | nomfa | u["Status"].eq("Inactive 30d+")] if pick == "Needs review" else u[u["Status"].eq("Active")]
         view = view.assign(MFA=np.where(view["Type"].eq("Service"), "n/a", np.where(view["HAS_MFA"].fillna(False).astype(bool), "Yes", "No")))
@@ -3372,24 +3699,24 @@ def page_access():
               {"USER_NAME": "User", "DAYS_SINCE_LOGIN": st.column_config.NumberColumn("Days since login", format="%d"),
                "DEFAULT_ROLE": "Default role", "QUERIES_30D": st.column_config.NumberColumn("Queries 30d", format="%d")}, height=360)
     with b:
-        section("Sign-ins", f.range_text)
-        if logins.empty:
-            empty_for("VW_LOGIN_HISTORY", f, "logins")
-        else:
-            grain = grain_for(f.days)
-            l = logins.assign(BUCKET=bucket(logins["LOGIN_DATE"], grain)).groupby("BUCKET", as_index=False)[["SUCCESSFUL_LOGINS", "FAILED_LOGINS"]].sum()
-            l = l.melt("BUCKET", var_name="Result", value_name="N")
-            l["Result"] = l["Result"].map({"SUCCESSFUL_LOGINS": "Succeeded", "FAILED_LOGINS": "Failed"})
-            show(chart_stacked(l, "BUCKET", "N", "Result", grain, {"Succeeded": "#b9c7d6", "Failed": BAD}, ["Succeeded", "Failed"],
-                               height=180, y_title="Logins", value_fmt=",.0f"))
-            top_fail = logins.groupby("USER_NAME")["FAILED_LOGINS"].sum().sort_values(ascending=False)
-            top_fail = top_fail[top_fail > 0].head(5)
-            if len(top_fail):
-                st.caption("Most failed attempts: " + ", ".join(f"{k} ({int(v)})" for k, v in top_fail.items()))
+        with card("Sign-ins", f"Successful vs failed · {f.range_text}"):
+            if logins.empty:
+                empty_for("VW_LOGIN_HISTORY", f, "logins")
+            else:
+                grain = grain_for(f.days)
+                l = logins.assign(BUCKET=bucket(logins["LOGIN_DATE"], grain)).groupby("BUCKET", as_index=False)[["SUCCESSFUL_LOGINS", "FAILED_LOGINS"]].sum()
+                l = l.melt("BUCKET", var_name="Result", value_name="N")
+                l["Result"] = l["Result"].map({"SUCCESSFUL_LOGINS": "Succeeded", "FAILED_LOGINS": "Failed"})
+                show(chart_stacked(l, "BUCKET", "N", "Result", grain, {"Succeeded": SEQ_BLUE[1], "Failed": STATUS["critical"]},
+                                   ["Succeeded", "Failed"], height=190, y_title="Logins", value_fmt=",.0f"))
+                top_fail = logins.groupby("USER_NAME")["FAILED_LOGINS"].sum().sort_values(ascending=False)
+                top_fail = top_fail[top_fail > 0].head(5)
+                if len(top_fail):
+                    st.caption("Most failed attempts: " + ", ".join(f"{k} ({int(v)})" for k, v in top_fail.items()))
         if not sess.empty:
-            section("How people connect", "Sessions by client")
-            g = sess.groupby("CLIENT_APPLICATION", as_index=False)["SESSION_COUNT"].sum()
-            show(chart_hbar(g, "CLIENT_APPLICATION", "SESSION_COUNT", fmt=",.0f", max_rows=8))
+            with card("How people connect", f"Sessions by client · {f.range_text}"):
+                g = sess.groupby("CLIENT_APPLICATION", as_index=False)["SESSION_COUNT"].sum()
+                show(chart_hbar(g, "CLIENT_APPLICATION", "SESSION_COUNT", fmt=",.0f", max_rows=8))
 
 
 # -----------------------------------------------------------------------------
@@ -3428,8 +3755,7 @@ def page_health():
     with c4:
         kpi("Version", APP_VERSION, help=f"Schema {SCHEMA}")
     a, b = st.columns([1.6, 1], gap="medium")
-    with a:
-        section("Sources loaded this session", "Every view this session read, with freshness and timing.")
+    with a, card("Sources loaded this session", "Every view this session read, with freshness and timing"):
         b1, b2 = st.columns(2)
         if b1.button("Check every source", icon=":material/fact_check:", use_container_width=True,
                      help="Reads every view for the last 30 days, so you can see access and freshness in one place."):
@@ -3454,24 +3780,24 @@ def page_health():
             table(loads[["Source", "Status", "Freshness", "Rows", "Latest data", "Query seconds", "Served from", "Error"]],
                   {"Rows": st.column_config.NumberColumn(format="%d"), "Query seconds": st.column_config.NumberColumn(format="%.2f")}, height=420)
     with b:
-        section("Pricing", "Used only when you show spend in USD")
-        if st.button("Detect contract price", icon=":material/price_check:", use_container_width=True):
-            r, msg = detect_rate()
-            if r:
-                st.session_state["f_rate"] = round(r, 4)
-                st.success(f"${r:.2f} per credit. {msg}")
-            else:
-                st.info(msg)
-        st.caption("List prices per credit, AWS US on demand: Standard 2 USD, Enterprise 3 USD, Business Critical 4 USD. "
-                   "Other regions cost more. Set your rate under Options next to the period selector.")
-        section("Known limits")
-        md(st, 
-            "- ACCOUNT_USAGE lags 45 minutes to 3 hours, so today is always partial and excluded from run-rates.\n"
-            "- Credits are metered before the daily cloud-services rebate. Billed credits can be up to 10% of compute lower.\n"
-            "- Per-user spend is query-attributed compute; idle warehouse time is not assigned to anyone.\n"
-            "- Savings figures are estimates from the last 30 days. Validate them before reporting.\n"
-            "- AI spend comes from the AI view layer (ai_spend_views.sql). AI / Cortex → Views & setup lists every view, "
-            "whether it is deployed, and its definition.")
+        with card("Pricing", "Used only when you show spend in USD"):
+            if st.button("Detect contract price", icon=":material/price_check:", use_container_width=True):
+                r, msg = detect_rate()
+                if r:
+                    st.session_state["f_rate"] = round(r, 4)
+                    st.success(f"${r:.2f} per credit. {msg}")
+                else:
+                    st.info(msg)
+            st.caption("List prices per credit, AWS US on demand: Standard 2 USD, Enterprise 3 USD, Business Critical 4 USD. "
+                       "Other regions cost more. Set your rate under Options next to the period selector.")
+        with card("Known limits"):
+            md(st, 
+                "- ACCOUNT_USAGE lags 45 minutes to 3 hours, so today is always partial and excluded from run-rates.\n"
+                "- Credits are metered before the daily cloud-services rebate. Billed credits can be up to 10% of compute lower.\n"
+                "- Per-user spend is query-attributed compute; idle warehouse time is not assigned to anyone.\n"
+                "- Savings figures are estimates from the last 30 days. Validate them before reporting.\n"
+                "- AI spend comes from the AI view layer (ai_spend_views.sql). AI / Cortex → Views & setup lists every view, "
+                "whether it is deployed, and its definition.")
 
 
 # =============================================================================
@@ -3601,6 +3927,7 @@ def main():
         for p in group:
             PAGES[p.title] = p
     page = st.navigation(nav)
+    st.session_state["_ui_seq"] = 0
     top_bar(page.title)
     sidebar_status()
     page.run()
