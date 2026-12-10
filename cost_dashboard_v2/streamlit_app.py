@@ -26,7 +26,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-APP_VERSION = "2.6.0"
+APP_VERSION = "2.6.1"
 SCHEMA = "ECOMMERCE_DEV.COST_ANALYTICS"
 CACHE_TTL = 1800           # seconds; shared by every viewer. ACCOUNT_USAGE itself lags 45 min - 3 h,
                            # so re-reading more often only re-downloads the same numbers.
@@ -4553,7 +4553,8 @@ def _account_read(name, start, end, role, source):
     try:
         df = _sql(ACCOUNT_SQL[name].format(start=f"{start:%Y-%m-%d}", end=f"{end:%Y-%m-%d}"))
         df.columns = [str(c).strip('"').upper() for c in df.columns]
-        return df, None
+        # Snowflake NUMBER arrives as decimal.Decimal; _normalize turns it into float and dates into datetimes
+        return _normalize(df), None
     except Exception as exc:
         return None, f"{type(exc).__name__}: {str(exc).splitlines()[0][:200] if str(exc) else ''}"
 
