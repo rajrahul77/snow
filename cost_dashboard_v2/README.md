@@ -41,3 +41,17 @@ AI / Cortex tabs: Spend · Use cases · Teams & people · Models · Agents · Co
 ## Not yet carried over from v1
 
 Dynamic tables and replication costs, billed vs used, hourly concurrency, per-user efficiency scores, the AI peak-day drill-down and lifetime per-user AI tables.
+
+## How spend is turned into money (v2.5.0)
+
+The price of a credit is set from the account type; there is no manual price setting.
+
+| Account type (detected) | Price per credit used |
+|---|---|
+| Capacity contract | Your contract rate from `ORGANIZATION_USAGE.RATE_SHEET_DAILY`, else invoiced amount per credit |
+| On demand | The on-demand rate from the rate sheet or invoices, else the regional list price |
+| Trial (30 days, $400 free usage) | On-demand list price of the trial's edition and region, marked "free usage, not billed" |
+| Extended trial (student / education / event, still on free usage after 30 days) | Same as trial, with 120 days |
+
+Without `ORGANIZATION_USAGE` access the app uses the regional list price for the edition (Enterprise if unknown) and says so.
+Preview other account types on sample data with `DEMO_ACCOUNT_TYPE=trial|extended|ondemand|capacity`.
