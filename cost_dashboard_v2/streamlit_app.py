@@ -26,7 +26,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.6.0"
 SCHEMA = "ECOMMERCE_DEV.COST_ANALYTICS"
 CACHE_TTL = 1800           # seconds; shared by every viewer. ACCOUNT_USAGE itself lags 45 min - 3 h,
                            # so re-reading more often only re-downloads the same numbers.
@@ -321,16 +321,44 @@ TEXT_COLUMNS = {"STATE", "STATUS", "SURFACE", "RECOMMENDATION", "COST_CENTER", "
 # -----------------------------------------------------------------------------
 # Connection
 # -----------------------------------------------------------------------------
+CONNECT_RETRY_S = 60       # after a failed connection, try again this often instead of staying on sample data
+
+
 @st.cache_resource(show_spinner=False)
+def _open_connection():
+    """A live connection. Raises on failure, so a failure is never cached."""
+    conn = st.connection("snowflake")
+    conn.query("SELECT 1 AS OK", ttl=0)
+    _set_statement_timeout(conn)
+    return conn
+
+
+@st.cache_resource(show_spinner=False)
+def _connect_state():
+    """Shared: when the last connection attempt failed and why."""
+    return {}
+
+
 def _connect():
-    """Returns a live connection, or None to run on sample data."""
-    try:
-        conn = st.connection("snowflake")
-        conn.query("SELECT 1 AS OK", ttl=0)
-        _set_statement_timeout(conn)
-        return conn
-    except Exception:
+    """Returns a live connection, or None to run on sample data (the reason is kept for connection_error())."""
+    state = _connect_state()
+    if os.environ.get("CI_FORCE_DEMO"):
+        state.update(error="Sample data forced for testing (CI_FORCE_DEMO).", at=time.time())
         return None
+    if state.get("error") and time.time() - state.get("at", 0) < CONNECT_RETRY_S:
+        return None
+    try:
+        conn = _open_connection()
+        state.clear()
+        return conn
+    except Exception as exc:
+        state.update(error=f"{type(exc).__name__}: {str(exc).splitlines()[0][:300] if str(exc) else ''}", at=time.time())
+        return None
+
+
+def connection_error():
+    """Why the app is on sample data, or None when it is connected."""
+    return _connect_state().get("error")
 
 
 def _set_statement_timeout(conn):
@@ -2684,7 +2712,7 @@ def page_overview():
         order = [c for c in CATEGORY_COLORS if c in set(data["CATEGORY"])]
         show(chart_stacked(data, "BUCKET", "VALUE", "CATEGORY", grain, CATEGORY_COLORS, order, height=310,
                            prev=prev_line, y_title=unit_title(f)))
-    with right, card("What changed", f"Largest movers vs {f.prev_text}" if f.compare else "Turn on Compare in Options to see changes"):
+    with right, card("What changed", f"Largest movers vs {f.prev_text}" if f.compare else "Turn on Compare under Period to see changes"):
         if f.compare:
             movers_panel(cur, prev, f)
 
@@ -4415,6 +4443,325 @@ def page_health():
                 "whether it is deployed, and its definition.")
 
 
+# -----------------------------------------------------------------------------
+# My account: exactly what Snowflake reports for this account, read live
+# -----------------------------------------------------------------------------
+ACCOUNT_SQL = {
+    "identity": "SELECT CURRENT_ACCOUNT_NAME() AS ACCOUNT_NAME, CURRENT_ACCOUNT() AS ACCOUNT_LOCATOR, "
+                "CURRENT_ORGANIZATION_NAME() AS ORGANIZATION, CURRENT_REGION() AS REGION, CURRENT_VERSION() AS VERSION, "
+                "CURRENT_USER() AS APP_USER, CURRENT_ROLE() AS APP_ROLE, CURRENT_WAREHOUSE() AS APP_WAREHOUSE",
+    "metering": "SELECT USAGE_DATE, SERVICE_TYPE, SUM(CREDITS_USED_COMPUTE) AS COMPUTE, "
+                "SUM(CREDITS_USED_CLOUD_SERVICES) AS CLOUD_SERVICES, SUM(CREDITS_USED) AS USED, "
+                "SUM(CREDITS_ADJUSTMENT_CLOUD_SERVICES) AS ADJUSTMENT, SUM(CREDITS_BILLED) AS BILLED "
+                "FROM SNOWFLAKE.ACCOUNT_USAGE.METERING_DAILY_HISTORY "
+                "WHERE USAGE_DATE BETWEEN '{start}'::DATE AND '{end}'::DATE GROUP BY 1, 2",
+    "currency": "SELECT USAGE_DATE, SERVICE_TYPE, RATING_TYPE, BALANCE_SOURCE, CURRENCY, SUM(USAGE) AS USAGE, "
+                "SUM(USAGE_IN_CURRENCY) AS AMOUNT FROM SNOWFLAKE.ORGANIZATION_USAGE.USAGE_IN_CURRENCY_DAILY "
+                "WHERE ACCOUNT_LOCATOR = CURRENT_ACCOUNT() AND USAGE_DATE BETWEEN '{start}'::DATE AND '{end}'::DATE "
+                "GROUP BY 1, 2, 3, 4, 5",
+    "balance": "SELECT DATE, CURRENCY, FREE_USAGE_BALANCE, CAPACITY_BALANCE, ROLLOVER_BALANCE, "
+               "ON_DEMAND_CONSUMPTION_BALANCE FROM SNOWFLAKE.ORGANIZATION_USAGE.REMAINING_BALANCE_DAILY "
+               "WHERE DATE >= DATEADD(day, -90, CURRENT_DATE()) ORDER BY DATE",
+    "storage": "SELECT * FROM SNOWFLAKE.ACCOUNT_USAGE.STORAGE_USAGE "
+               "WHERE USAGE_DATE >= DATEADD(day, -35, CURRENT_DATE()) ORDER BY USAGE_DATE",
+    "objects": "SELECT (SELECT COUNT(*) FROM SNOWFLAKE.ACCOUNT_USAGE.DATABASES WHERE DELETED IS NULL) AS DATABASES, "
+               "(SELECT COUNT(*) FROM SNOWFLAKE.ACCOUNT_USAGE.USERS WHERE DELETED_ON IS NULL AND NOT COALESCE(TRY_TO_BOOLEAN(TO_VARCHAR(DISABLED)), FALSE)) AS ACTIVE_USERS, "
+               "(SELECT COUNT(DISTINCT WAREHOUSE_NAME) FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY "
+               "  WHERE START_TIME >= DATEADD(day, -30, CURRENT_TIMESTAMP())) AS ACTIVE_WAREHOUSES",
+    "warehouses": "SHOW WAREHOUSES",
+}
+ACCOUNT_GRANTS = {
+    "metering": "GRANT IMPORTED PRIVILEGES ON DATABASE SNOWFLAKE TO ROLE <app_owner_role>;",
+    "storage": "GRANT IMPORTED PRIVILEGES ON DATABASE SNOWFLAKE TO ROLE <app_owner_role>;",
+    "objects": "GRANT IMPORTED PRIVILEGES ON DATABASE SNOWFLAKE TO ROLE <app_owner_role>;",
+    "currency": "GRANT DATABASE ROLE SNOWFLAKE.ORGANIZATION_BILLING_VIEWER TO ROLE <app_owner_role>;",
+    "balance": "GRANT DATABASE ROLE SNOWFLAKE.ORGANIZATION_BILLING_VIEWER TO ROLE <app_owner_role>;",
+    "warehouses": "GRANT MONITOR ON WAREHOUSE <name> TO ROLE <app_owner_role>;  -- per warehouse",
+}
+ACCOUNT_SOURCE_NAMES = {
+    "identity": "Session context functions", "metering": "ACCOUNT_USAGE.METERING_DAILY_HISTORY",
+    "currency": "ORGANIZATION_USAGE.USAGE_IN_CURRENCY_DAILY", "balance": "ORGANIZATION_USAGE.REMAINING_BALANCE_DAILY",
+    "storage": "ACCOUNT_USAGE.STORAGE_USAGE", "objects": "ACCOUNT_USAGE.DATABASES / USERS / WAREHOUSE_METERING_HISTORY",
+    "warehouses": "SHOW WAREHOUSES",
+}
+
+
+def _demo_account(name, start, end):
+    """Sample frames with the same columns as the live queries."""
+    rng = np.random.default_rng(7)
+    p = account_profile()
+    if name == "identity":
+        return pd.DataFrame([{"ACCOUNT_NAME": p.get("account"), "ACCOUNT_LOCATOR": p.get("locator"),
+                              "ORGANIZATION": p.get("org"), "REGION": p.get("region"), "VERSION": "9.40.1",
+                              "APP_USER": "PREVIEW.USER", "APP_ROLE": "FINOPS_VIEWER", "APP_WAREHOUSE": "FINOPS_WH"}])
+    if name in ("metering", "currency"):
+        days = pd.date_range(start, end, freq="D")
+        svc = {"WAREHOUSE_METERING": 38.0, "AI_SERVICES": 6.5, "SERVERLESS_TASK": 2.2, "AUTO_CLUSTERING": 1.1,
+               "PIPE": 0.8, "SNOWPARK_CONTAINER_SERVICES": 1.6}
+        rows = []
+        for d in days:
+            for k, base in svc.items():
+                used = max(0.0, base * rng.uniform(0.6, 1.3) * (0.55 if d.weekday() >= 5 else 1))
+                cs = used * 0.06 if k == "WAREHOUSE_METERING" else 0.0
+                adj = -min(cs, used * 0.1)
+                rows.append({"USAGE_DATE": d, "SERVICE_TYPE": k, "COMPUTE": used, "CLOUD_SERVICES": cs,
+                             "USED": used + cs, "ADJUSTMENT": adj, "BILLED": used + cs + adj})
+        m = pd.DataFrame(rows)
+        if name == "metering":
+            return m
+        trial = p.get("contract") in ("Trial", "Extended trial")
+        return m.assign(RATING_TYPE="compute", BALANCE_SOURCE="free usage" if trial else "capacity",
+                        CURRENCY="USD", USAGE=m["BILLED"], AMOUNT=m["BILLED"] * float(p.get("rate") or 3.0)
+                        )[["USAGE_DATE", "SERVICE_TYPE", "RATING_TYPE", "BALANCE_SOURCE", "CURRENCY", "USAGE", "AMOUNT"]]
+    if name == "balance":
+        d90 = pd.date_range(today_utc() - timedelta(days=89), today_utc() - timedelta(days=1), freq="D")
+        trial = p.get("contract") in ("Trial", "Extended trial")
+        n = np.arange(len(d90))
+        out = pd.DataFrame({"DATE": d90, "CURRENCY": "USD", "FREE_USAGE_BALANCE": 0.0,
+                            "CAPACITY_BALANCE": 0.0 if trial else 250_000 - n * 742.0,
+                            "ROLLOVER_BALANCE": 0.0, "ON_DEMAND_CONSUMPTION_BALANCE": 0.0})
+        if trial:  # the free balance starts at $400 on the day the account was created
+            age = int(p.get("account_age_days") or 30)
+            out = out.tail(age).reset_index(drop=True)
+            left = numv(p.get("free_left"), 0.0)
+            out["FREE_USAGE_BALANCE"] = np.linspace(400.0, left, len(out))
+        return out
+    if name == "storage":
+        d35 = pd.date_range(today_utc() - timedelta(days=34), today_utc() - timedelta(days=1), freq="D")
+        g = np.linspace(41, 44, len(d35)) * (1e9 if p.get("contract") in ("Trial", "Extended trial") else 1e12)
+        return pd.DataFrame({"USAGE_DATE": d35, "STORAGE_BYTES": g, "STAGE_BYTES": g * 0.04,
+                             "FAILSAFE_BYTES": g * 0.11, "HYBRID_TABLE_STORAGE_BYTES": 0.0})
+    if name == "objects":
+        return pd.DataFrame([{"DATABASES": 14, "ACTIVE_USERS": 63, "ACTIVE_WAREHOUSES": 7}])
+    if name == "warehouses":
+        return pd.DataFrame([
+            ("ANALYTICS_WH", "STARTED", "STANDARD", "Large", 1, 3, 600, "true", "ECONOMY"),
+            ("ETL_WH", "SUSPENDED", "STANDARD", "Medium", 1, 1, 60, "true", "STANDARD"),
+            ("DEV_WH", "STARTED", "STANDARD", "Small", 1, 1, 3600, "true", "STANDARD"),
+            ("BI_WH", "SUSPENDED", "STANDARD", "Small", 1, 2, 300, "true", "STANDARD"),
+            ("FINOPS_WH", "SUSPENDED", "STANDARD", "X-Small", 1, 1, 60, "true", "STANDARD"),
+        ], columns=["NAME", "STATE", "TYPE", "SIZE", "MIN_CLUSTER_COUNT", "MAX_CLUSTER_COUNT", "AUTO_SUSPEND",
+                    "AUTO_RESUME", "SCALING_POLICY"])
+    return pd.DataFrame()
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def _account_read(name, start, end, role, source):
+    """(DataFrame or None, error or None) for one account source. Never raises."""
+    if source == "demo":
+        return _demo_account(name, start, end), None
+    try:
+        df = _sql(ACCOUNT_SQL[name].format(start=f"{start:%Y-%m-%d}", end=f"{end:%Y-%m-%d}"))
+        df.columns = [str(c).strip('"').upper() for c in df.columns]
+        return df, None
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {str(exc).splitlines()[0][:200] if str(exc) else ''}"
+
+
+def account_read(name, f):
+    df, err = _account_read(name, f.start, f.end, session_context()[1], backend())
+    st.session_state.setdefault("_account_reads", {})[name] = err
+    return df, err
+
+
+def _no_access(name, err):
+    st.caption(f"Not readable by the app's role: {err}")
+    st.code(ACCOUNT_GRANTS.get(name, ""), language="sql")
+
+
+def _tb(v):
+    return numv(v) / 1e12
+
+
+def page_account():
+    f = Filters()
+    p = account_profile()
+    if is_demo():
+        reason = connection_error()
+        st.warning("**This page is showing sample data, not your account.** The app could not connect to Snowflake"
+                   + (f": `{reason}`" if reason else ".")
+                   + " Run it as a Streamlit app inside Snowflake, or add a `[connections.snowflake]` entry to "
+                     "`.streamlit/secrets.toml` when running locally. The app retries the connection every minute.",
+                   icon=":material/warning:")
+
+    ident, ierr = account_read("identity", f)
+    objs, _ = account_read("objects", f)
+    r = ident.iloc[0] if ident is not None and not ident.empty else {}
+    o = objs.iloc[0] if objs is not None and not objs.empty else {}
+    left, right = st.columns([1.15, 1], gap="medium")
+    with left, card("This account", "Read live from Snowflake"):
+        region = txt(r.get("REGION") if hasattr(r, "get") else None) or p.get("region") or ""
+        rows = [("Account", txt(r.get("ACCOUNT_NAME")) if len(r) else p.get("account") or "—"),
+                ("Account locator", txt(r.get("ACCOUNT_LOCATOR")) if len(r) else "—"),
+                ("Organization", txt(r.get("ORGANIZATION")) if len(r) else p.get("org") or "—"),
+                ("Region", str(region).split(".")[-1] or "—"),
+                ("Cloud", _cloud_of(region)[0] or "—"),
+                ("Snowflake version", txt(r.get("VERSION")) if len(r) else "—"),
+                ("Edition", (p.get("edition") or "Unknown") + (f" ({p['edition_from']})" if p.get("edition_from") else "")),
+                ("Account type", (p.get("contract") or "Unknown") + (f" · {p['contract_note']}" if p.get("contract_note") else ""))]
+        if p.get("trial_days_left") is not None:
+            rows.append(("Trial days left", str(p["trial_days_left"])))
+        if p.get("account_age_days") is not None:
+            rows.append(("Account age", f"{p['account_age_days']} days"))
+        rows.append(("Price per credit", f"{f.sym}{f.rate:,.2f} ({f.rate_from})"))
+        if len(r):
+            rows.append(("App runs as", f"{txt(r.get('APP_ROLE'))} on {txt(r.get('APP_WAREHOUSE')) or 'no warehouse'}"))
+        md(st, "<div class='ci-kv'>" + "".join(f"<span>{html.escape(k)}</span><b>{html.escape(str(v))}</b>" for k, v in rows)
+           + "</div>", unsafe_allow_html=True)
+        if p.get("rate_note"):
+            st.caption(p["rate_note"])
+        if ierr:
+            st.caption(f"Session context unavailable: {ierr}")
+    with right, card("What is in it", "Live counts"):
+        a, b, c = st.columns(3)
+        with a:
+            kpi("Databases", f"{int(numv(o.get('DATABASES'))):,}" if len(o) else "—")
+        with b:
+            kpi("Active users", f"{int(numv(o.get('ACTIVE_USERS'))):,}" if len(o) else "—", help="Not disabled, not dropped.")
+        with c:
+            kpi("Warehouses used", f"{int(numv(o.get('ACTIVE_WAREHOUSES'))):,}" if len(o) else "—", help="Ran at least once in the last 30 days.")
+        bal, berr = account_read("balance", f)
+        if bal is not None and not bal.empty:
+            last = bal.iloc[-1]
+            parts = [("Free usage", "FREE_USAGE_BALANCE"), ("Capacity", "CAPACITY_BALANCE"),
+                     ("Rollover", "ROLLOVER_BALANCE"), ("On-demand owed", "ON_DEMAND_CONSUMPTION_BALANCE")]
+            cur = txt(last.get("CURRENCY"), "USD")
+            sym = CURRENCY_SYMBOLS.get(cur, cur + " ")
+            vals = [(k, abs(numv(last.get(c)))) for k, c in parts if c in bal.columns and abs(numv(last.get(c))) > 0]
+            st.markdown(f"**Remaining balance** · {pd.to_datetime(last['DATE']):%d %b %Y}")
+            md(st, "<div class='ci-kv'>" + "".join(f"<span>{k}</span><b>{sym}{v:,.2f}</b>" for k, v in vals)
+               + "</div>" if vals else "<span class='ci-note'>No balance left on any bucket.</span>", unsafe_allow_html=True)
+            long = bal.melt("DATE", [c for _, c in parts if c in bal.columns], var_name="BUCKET_NAME", value_name="V")
+            long = long[long["V"].abs() > 0]
+            if not long.empty:
+                long["BUCKET_NAME"] = long["BUCKET_NAME"].map(dict((c, k) for k, c in parts))
+                long["V"] = long["V"].abs()
+                show(chart_lines(long, "DATE", "V", "BUCKET_NAME", "Day", height=170, y_title=cur))
+        elif berr:
+            st.markdown("**Remaining balance**")
+            _no_access("balance", berr)
+
+    # Credits, exactly as metered and billed
+    met, merr = account_read("metering", f)
+    with card("Credits used and billed", f"METERING_DAILY_HISTORY · {f.range_text} · data lags up to 3 hours"):
+        if met is None:
+            _no_access("metering", merr)
+        elif met.empty:
+            empty("No metered usage in this period")
+        else:
+            used, comp, cs = num(met, "USED"), num(met, "COMPUTE"), num(met, "CLOUD_SERVICES")
+            adj, billed = num(met, "ADJUSTMENT"), num(met, "BILLED")
+            k1, k2, k3, k4 = st.columns(4)
+            with k1:
+                kpi("Credits used", f"{used:,.2f}", help="Compute plus cloud services, before the daily adjustment.")
+            with k2:
+                kpi("Cloud services", f"{cs:,.2f}", help="Cloud services credits. Only the part above 10% of daily compute is billed.")
+            with k3:
+                kpi("Cloud services adjustment", f"{adj:,.2f}", help="Credits Snowflake did not bill (the daily 10% allowance).")
+            with k4:
+                kpi("Credits billed", f"{billed:,.2f}", alt=f"≈ {f.sym}{billed * f.rate:,.2f}",
+                    help=f"Credits billed × {f.sym}{f.rate:,.2f} per credit ({f.rate_from}). "
+                         + (p.get("billed_note") or ""))
+            grain = grain_for(f.days)
+            d = met.assign(BUCKET=bucket(met["USAGE_DATE"], grain), SERVICE=met["SERVICE_TYPE"].map(service_label))
+            g = d.groupby(["BUCKET", "SERVICE"], as_index=False)["BILLED"].sum()
+            g["VALUE"] = scale(g["BILLED"], f)
+            show(chart_stacked(g, "BUCKET", "VALUE", "SERVICE", grain, entity_colors(g["SERVICE"].unique()),
+                               height=260, y_title=unit_title(f)))
+            by = (met.groupby("SERVICE_TYPE", as_index=False)[["COMPUTE", "CLOUD_SERVICES", "ADJUSTMENT", "BILLED"]].sum()
+                  .sort_values("BILLED", ascending=False))
+            by.insert(1, "Service", by["SERVICE_TYPE"].map(service_label))
+            by["Share"] = by["BILLED"] / max(billed, 1e-9)
+            by[f"Billed ({f.currency})"] = by["BILLED"] * f.rate
+            table(by.drop(columns="SERVICE_TYPE").rename(columns={
+                "COMPUTE": "Compute credits", "CLOUD_SERVICES": "Cloud services credits",
+                "ADJUSTMENT": "Adjustment", "BILLED": "Credits billed"}),
+                {"Compute credits": st.column_config.NumberColumn(format="%.2f"),
+                 "Cloud services credits": st.column_config.NumberColumn(format="%.2f"),
+                 "Adjustment": st.column_config.NumberColumn(format="%.2f"),
+                 "Credits billed": st.column_config.NumberColumn(format="%.2f"),
+                 "Share": st.column_config.ProgressColumn(format="percent", min_value=0, max_value=1),
+                 f"Billed ({f.currency})": st.column_config.NumberColumn(format=f"{f.sym}%.2f")})
+
+    # Money, exactly as Snowflake rated it
+    cur_df, cerr = account_read("currency", f)
+    with card("Spend in money, as Snowflake rated it", f"USAGE_IN_CURRENCY_DAILY · {f.range_text}"):
+        if cur_df is None:
+            st.caption("The exact amount in your currency needs organization billing access. Until then the figures "
+                       f"above use {f.sym}{f.rate:,.2f} per credit ({f.rate_from}).")
+            _no_access("currency", cerr)
+        elif cur_df.empty:
+            empty("No rated usage in this period", "Organization usage lags up to 72 hours.")
+        else:
+            ccy = txt(cur_df["CURRENCY"].dropna().iloc[0], "USD") if cur_df["CURRENCY"].notna().any() else "USD"
+            sym = CURRENCY_SYMBOLS.get(ccy, ccy + " ")
+            total = num(cur_df, "AMOUNT")
+            src = cur_df.groupby(cur_df["BALANCE_SOURCE"].astype(str).str.lower())["AMOUNT"].sum()
+            k1, k2, k3 = st.columns(3)
+            with k1:
+                kpi("Total rated", f"{sym}{total:,.2f}", help="Every rating type (compute, storage, data transfer...) for this account.")
+            with k2:
+                free = float(src.get("free usage", 0))
+                kpi("From free usage", f"{sym}{free:,.2f}", help="Paid by the trial's free balance; not invoiced.")
+            with k3:
+                kpi("Invoiced or drawn from contract", f"{sym}{total - free:,.2f}", help="Capacity, rollover and overage.")
+            by = (cur_df.groupby(["RATING_TYPE", "SERVICE_TYPE", "BALANCE_SOURCE"], as_index=False)[["USAGE", "AMOUNT"]].sum()
+                  .sort_values("AMOUNT", ascending=False))
+            by["Per unit"] = by["AMOUNT"] / by["USAGE"].where(by["USAGE"] != 0)
+            table(by.rename(columns={"RATING_TYPE": "Rating type", "SERVICE_TYPE": "Service", "BALANCE_SOURCE": "Paid from",
+                                     "USAGE": "Usage", "AMOUNT": f"Amount ({ccy})"}),
+                  {"Usage": st.column_config.NumberColumn(format="%.3f"),
+                   f"Amount ({ccy})": st.column_config.NumberColumn(format=f"{sym}%.2f"),
+                   "Per unit": st.column_config.NumberColumn(format=f"{sym}%.3f")})
+
+    a, b = st.columns([1, 1.25], gap="medium")
+    with a, card("Storage now", "STORAGE_USAGE · latest day, average bytes"):
+        stor, serr = account_read("storage", f)
+        if stor is None:
+            _no_access("storage", serr)
+        elif stor.empty:
+            empty("No storage history yet")
+        else:
+            last = stor.iloc[-1]
+            parts = [("Tables", "STORAGE_BYTES"), ("Stages", "STAGE_BYTES"), ("Fail-safe", "FAILSAFE_BYTES"),
+                     ("Hybrid tables", "HYBRID_TABLE_STORAGE_BYTES")]
+            vals = [(k, _tb(last.get(c))) for k, c in parts if c in stor.columns]
+            tot = sum(v for _, v in vals)
+            price = storage_price_tb()
+            kpi("Total storage", f"{tot:,.3f} TB", alt=f"≈ {f.sym}{tot * price:,.2f} per month",
+                help=f"At {f.sym}{price:,.2f} per TB-month ({'contract rate' if p.get('storage_rate_tb') else 'on-demand list price'}).")
+            md(st, "<div class='ci-kv'>" + "".join(f"<span>{k}</span><b>{v:,.3f} TB</b>" for k, v in vals)
+               + "</div>", unsafe_allow_html=True)
+    with b, card("Warehouses", "SHOW WAREHOUSES · current settings"):
+        wh, werr = account_read("warehouses", f)
+        if wh is None:
+            _no_access("warehouses", werr)
+        elif wh.empty:
+            empty("No warehouses visible to the app's role")
+        else:
+            cols = [c for c in ["NAME", "STATE", "SIZE", "TYPE", "MIN_CLUSTER_COUNT", "MAX_CLUSTER_COUNT", "AUTO_SUSPEND",
+                                "AUTO_RESUME", "SCALING_POLICY"] if c in wh.columns]
+            w = wh[cols].copy()
+            if "SIZE" in w.columns:
+                w["Credits per hour"] = w["SIZE"].map(lambda s: WAREHOUSE_CREDITS_PER_HOUR.get(
+                    str(s).upper().replace("-", "").replace("_", "").replace(" ", "")))
+            table(w.rename(columns=lambda c: c.replace("_", " ").capitalize()),
+                  {"Credits per hour": st.column_config.NumberColumn(format="%g", help="Standard warehouse, one cluster.")})
+
+    with st.expander("Where every number on this page comes from"):
+        reads = st.session_state.get("_account_reads", {})
+        table(pd.DataFrame([{"Source": ACCOUNT_SOURCE_NAMES[k], "Readable": reads.get(k) is None,
+                             "Error": reads.get(k) or "", "Grant if missing": ACCOUNT_GRANTS.get(k, "") if reads.get(k) else ""}
+                            for k in ACCOUNT_SQL if k in reads]),
+              {"Readable": st.column_config.CheckboxColumn()})
+        st.caption("Streamlit in Snowflake runs every query with the app owner's role. Grants go to that role.")
+
+
+WAREHOUSE_CREDITS_PER_HOUR = {"XSMALL": 1, "SMALL": 2, "MEDIUM": 4, "LARGE": 8, "XLARGE": 16, "XXLARGE": 32,
+                              "2XLARGE": 32, "XXXLARGE": 64, "3XLARGE": 64, "X4LARGE": 128, "4XLARGE": 128,
+                              "5XLARGE": 256, "6XLARGE": 512}
+
+
 # =============================================================================
 # App shell: navigation, one global filter bar, sidebar status.
 # =============================================================================
@@ -4429,6 +4776,7 @@ PAGE_META = {  # title: (subtitle, uses the date range)
     "Budget & forecast": ("This month against budget, with forecast, spikes and guardrails.", False),
     "Access": ("Accounts, MFA and sign-ins.", True),
     "Data health": ("Is the data complete and fresh? Sources, timing and pricing.", False),
+    "My account": ("Exactly what Snowflake reports for this account: type, credits, money, balance and storage.", True),
 }
 
 
@@ -4532,7 +4880,7 @@ def sidebar_status():
         st.divider()
         if is_demo():
             md(st, "<div class='ci-side-note'><span class='ci-dot' style='background:#d59a1c'></span><b>Sample data</b>"
-                   "<br>Connect Snowflake to see your account.</div>", unsafe_allow_html=True)
+                   "<br>Not connected to Snowflake. Open My account for the reason.</div>", unsafe_allow_html=True)
         else:
             user, role = session_context()
             md(st, f"<div class='ci-side-note'><span class='ci-dot' style='background:#2f8a52'></span>Connected as "
@@ -4560,6 +4908,7 @@ def main():
                     st.Page(page_platform, title="Platform", icon=":material/database:", url_path="platform")],
         "Govern": [st.Page(page_budget, title="Budget & forecast", icon=":material/account_balance_wallet:", url_path="budget"),
                    st.Page(page_access, title="Access", icon=":material/shield_person:", url_path="access"),
+                   st.Page(page_account, title="My account", icon=":material/account_circle:", url_path="account"),
                    st.Page(page_health, title="Data health", icon=":material/monitor_heart:", url_path="health")],
     }
     for group in nav.values():

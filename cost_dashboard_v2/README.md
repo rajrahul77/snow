@@ -34,7 +34,7 @@ With 0.6 s simulated per query: Overview with an empty cache 10.9 s → 4.1 s, p
 
 ## Pages
 
-Overview · Explorer · Savings · Warehouses · Queries · AI / Cortex · Platform · Budget & forecast · Access · Data health.
+Overview · Explorer · Savings · Warehouses · Queries · AI / Cortex · Platform · Budget & forecast · Access · My account · Data health.
 
 AI / Cortex tabs: Spend · Use cases · Teams & people · Models · Agents · Cortex Code · Queries · Alerts · Bill check · Views & setup.
 
@@ -55,3 +55,20 @@ The price of a credit is set from the account type; there is no manual price set
 
 Without `ORGANIZATION_USAGE` access the app uses the regional list price for the edition (Enterprise if unknown) and says so.
 Preview other account types on sample data with `DEMO_ACCOUNT_TYPE=trial|extended|ondemand|capacity`.
+
+## My account (v2.6.0)
+
+Reads the account directly from Snowflake, for the selected period:
+
+| Card | Source |
+|---|---|
+| This account: name, locator, organization, region, cloud, version, edition, account type, trial days left, price per credit, role and warehouse the app runs as | Context functions, `ORGANIZATION_USAGE.ACCOUNTS` / `RATE_SHEET_DAILY` |
+| What is in it: databases, active users, warehouses used in 30 days | `ACCOUNT_USAGE.DATABASES`, `USERS`, `WAREHOUSE_METERING_HISTORY` |
+| Remaining balance (free trial usage, capacity, rollover, on-demand owed) | `ORGANIZATION_USAGE.REMAINING_BALANCE_DAILY` |
+| Credits used, cloud services adjustment and credits billed, per service | `ACCOUNT_USAGE.METERING_DAILY_HISTORY` |
+| Spend in money as Snowflake rated it, per service and balance source | `ORGANIZATION_USAGE.USAGE_IN_CURRENCY_DAILY` |
+| Storage now (tables, stages, fail-safe, hybrid) | `ACCOUNT_USAGE.STORAGE_USAGE` |
+| Warehouses and their settings | `SHOW WAREHOUSES` |
+
+A card the app's role cannot read shows the exact `GRANT` to run. When the app cannot connect, it says why
+(on this page and in the sidebar) and retries every minute instead of staying on sample data.
