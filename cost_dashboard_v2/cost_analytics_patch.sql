@@ -205,14 +205,20 @@ GRANT SELECT ON ALL TABLES IN SCHEMA ECOMMERCE_DEV.COST_ANALYTICS TO ROLE FINOPS
 GRANT SELECT ON FUTURE VIEWS IN SCHEMA ECOMMERCE_DEV.COST_ANALYTICS TO ROLE FINOPS_VIEWER;
 GRANT USAGE ON WAREHOUSE SNOWFLAKE_LEARNING_WH                TO ROLE FINOPS_VIEWER;
 GRANT USAGE ON STREAMLIT ECOMMERCE_DEV.COST_ANALYTICS.COST_ANALYTICS_DASHBOARD TO ROLE FINOPS_VIEWER;
--- Pricing detection on Data health also needs ORGANIZATION_USAGE, which only
--- ORGADMIN / ACCOUNTADMIN can read. Without it, enter the contract price instead.
+-- Account type and price detection (v2.4) read ORGANIZATION_USAGE: edition,
+-- contract type (trial / on demand / capacity), the contract rate per credit,
+-- remaining capacity and contract end. Run these in an ORGADMIN-enabled account
+-- or the organization account. Without them the app infers the edition and
+-- uses its list price (Standard 2, Enterprise 3, Business Critical 4 USD).
+-- GRANT DATABASE ROLE SNOWFLAKE.ORGANIZATION_BILLING_VIEWER  TO ROLE FINOPS_VIEWER;  -- rates, billed usage, balance, contract
+-- GRANT DATABASE ROLE SNOWFLAKE.ORGANIZATION_ACCOUNTS_VIEWER TO ROLE FINOPS_VIEWER;  -- edition
 
 -- ----------------------------------------------------------------------------
 -- 7. Optional: snapshot tables for speed on large accounts.
 --    ACCOUNT_USAGE views over a year of QUERY_HISTORY can take many seconds.
---    This copies every VW_* view into a table once a day; point the app at it
---    by setting SCHEMA = "ECOMMERCE_DEV.COST_ANALYTICS_SNAPSHOT".
+--    This copies every VW_* view into a table once a day. From v2.4 the app
+--    reads a snapshot table automatically whenever it is less than 30 hours
+--    old, and falls back to the live view otherwise. No app change needed.
 --    Cost: one CTAS per view per run. Check the task's credits on the
 --    Platform page after a week before making it more frequent.
 -- ----------------------------------------------------------------------------
@@ -246,6 +252,7 @@ CREATE OR REPLACE TASK REFRESH_COST_SNAPSHOTS_DAILY
 AS CALL ECOMMERCE_DEV.COST_ANALYTICS.REFRESH_COST_SNAPSHOTS();
 -- ALTER TASK REFRESH_COST_SNAPSHOTS_DAILY RESUME;   -- uncomment when you want it
 -- GRANT USAGE ON SCHEMA ECOMMERCE_DEV.COST_ANALYTICS_SNAPSHOT TO ROLE FINOPS_VIEWER;
+-- GRANT SELECT ON ALL TABLES IN SCHEMA ECOMMERCE_DEV.COST_ANALYTICS_SNAPSHOT TO ROLE FINOPS_VIEWER;
 -- GRANT SELECT ON FUTURE TABLES IN SCHEMA ECOMMERCE_DEV.COST_ANALYTICS_SNAPSHOT TO ROLE FINOPS_VIEWER;
 
 -- ----------------------------------------------------------------------------

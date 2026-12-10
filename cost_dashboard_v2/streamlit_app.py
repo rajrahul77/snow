@@ -12,7 +12,11 @@
 #   ends yesterday, so every date range has something to show.
 # =============================================================================
 import math
+import os
+import threading
 import hashlib
+import html
+import json
 import re
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -22,9 +26,14 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.4.0"
 SCHEMA = "ECOMMERCE_DEV.COST_ANALYTICS"
-CACHE_TTL = 600            # seconds; shared by every viewer of the app
+CACHE_TTL = 1800           # seconds; shared by every viewer. ACCOUNT_USAGE itself lags 45 min - 3 h,
+                           # so re-reading more often only re-downloads the same numbers.
+FETCH_WINDOWS = (35, 100, 400)  # days. Reads snap to one of these windows ending today, so switching
+                           # 7D -> 30D -> 90D (with or without comparison) is served from one cached read.
+PARALLEL_READS = 6         # a page's views are read side by side, not one after another
+USE_SNAPSHOTS = "auto"     # "auto": read COST_ANALYTICS_SNAPSHOT tables when they exist and are < 30 h old
 FAILURE_TTL = 60           # a failed source is retried after this many seconds
 QUERY_TIMEOUT_S = 90       # no single read may hold the app longer than this (Snowflake cancels it)
 SLOW_RETRY_S = 900         # a view that timed out is not tried again (by anyone) for this long
@@ -35,22 +44,25 @@ st.set_page_config(page_title="Cost Intelligence", page_icon=":material/insights
 
 # -----------------------------------------------------------------------------
 # Design tokens: one palette, one type scale, one set of chart rules for every page.
-# Categorical slots are the validated reference order (adjacent pairs clear CVD
-# Delta E 11.8 and normal-vision 20.5). A series keeps its colour wherever it appears.
+# A calm, muted categorical set (steel blue, amber, teal, violet, mustard, brick, moss, mauve):
+# validated with the dataviz checker - every adjacent pair clears CVD Delta E 9.0 and
+# normal-vision 16.5, all eight sit in the lightness band and above the chroma floor.
+# A series keeps its colour wherever it appears. Status colours are separate and always labelled.
 # CSS targets stable data-testids and st-key-* classes only, never generated names.
 # -----------------------------------------------------------------------------
+PAGE_BG = "#f6f7f9"                                         # app canvas; cards sit on it in white
 SURFACE = "#ffffff"
-INK, INK2, INK3 = "#18212b", "#5c6773", "#8d97a1"          # primary, secondary, tertiary text
+INK, INK2, INK3 = "#17202a", "#5b6570", "#8a939c"          # primary, secondary, tertiary text
 MUTED = INK2
-GRID, BASELINE, LINE = "#eceff2", "#c9cfd5", "#e4e8ec"     # hairline grid, axis baseline, card border
-SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+GRID, BASELINE, LINE = "#eef0f2", "#cdd2d7", "#e5e7eb"     # hairline grid, axis baseline, card border
+SERIES = ["#3b6ea8", "#e08a3c", "#2f9e8f", "#8a6fb0", "#d2a637", "#c4544f", "#4f8a3a", "#c46f9a"]
 SERIES_PALETTE = SERIES
-OTHER = "#c2c9d1"                                          # "Other" and de-emphasised marks
+OTHER = "#c5cad0"                                          # "Other" and de-emphasised marks
 ACCENT = SERIES[0]
-SEQ_BLUE = ["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0e3d7e"]
+SEQ_BLUE = ["#e1e9f3", "#c0d1e6", "#98b4d6", "#6d93c2", "#4775ab", "#2f5a8c", "#1f3f66"]
 # Status colours are reserved for meaning (never a series) and always ship with a label.
-STATUS = {"good": "#0aac23", "warning": "#fbb315", "serious": "#f18a59", "critical": "#dc3c3d"}
-GOOD, WARN, BAD = "#006c10", "#8a5a00", "#c4302f"          # the same states as text colours
+STATUS = {"good": "#2f8a52", "warning": "#d59a1c", "serious": "#d0692f", "critical": "#b93a32"}
+GOOD, WARN, BAD = "#1f6b3d", "#8a5a00", "#a8322b"          # the same states as text colours
 FONT = '"Source Sans", "Source Sans Pro", -apple-system, "Segoe UI", system-ui, sans-serif'
 
 # Fixed colour per known entity, in slot order (stacks draw in this order, so neighbours stay distinct).
@@ -58,12 +70,12 @@ CATEGORY_COLORS = {"Compute": SERIES[0], "Serverless": SERIES[1], "AI / Cortex":
                    "Containers": SERIES[3], "Cloud services": SERIES[4], "Other": OTHER}
 AI_PRODUCT_COLORS = {"AI Functions": SERIES[0], "Cortex Code": SERIES[1], "Cortex Search": SERIES[2],
                      "Cortex Agents": SERIES[3], "Snowflake Intelligence / CoWork": SERIES[4],
-                     "Document Processing": SERIES[5], "Cortex Analyst": SERIES[6], "AI Guardrails": SERIES[7],
+                     "Document Processing": SERIES[6], "Cortex Analyst": SERIES[7], "AI Guardrails": SERIES[5],
                      "Other": OTHER}
 COST_CLASS_COLORS = {"AI service credits": SERIES[0], "Warehouse compute for AI": SERIES[1]}
-KIND_STYLE = {  # recommendation kinds: label colour, background
-    "Savings": ("#0b5d1e", "#e3f5e7"), "Performance": ("#1b57b0", "#e5eefb"),
-    "Risk": ("#a3261f", "#fde9e7"), "Reliability": ("#5b3cc4", "#efeafd"),
+KIND_STYLE = {  # recommendation kinds: label colour, background (quiet tints, never loud fills)
+    "Savings": ("#1f6b3d", "#eaf4ee"), "Performance": ("#2f5a8c", "#ebf1f8"),
+    "Risk": ("#a8322b", "#f9ecea"), "Reliability": ("#5d4a86", "#f1eef7"),
 }
 
 
@@ -89,71 +101,107 @@ def entity_colors(names):
 
 CSS = """
 <style>
-/* ---------- layout ---------- */
-.block-container{padding-top:3.2rem;padding-bottom:3rem;max-width:1480px}
+/* ---------- canvas: a quiet grey page, white surfaces on it, hairlines instead of shadows ---------- */
+[data-testid="stAppViewContainer"], [data-testid="stMain"], .stApp{background:#f6f7f9}
+[data-testid="stHeader"]{background:transparent}
+[data-testid="stSidebar"]{background:#fbfbfc;border-right:1px solid #e5e7eb}
+[data-testid="stSidebar"] [data-testid="stSidebarNavLink"]{border-radius:8px}
+.block-container{padding-top:2.6rem;padding-bottom:3rem;max-width:1480px}
 [data-testid="stHorizontalBlock"]{flex-wrap:wrap;row-gap:.9rem}
 [data-testid="stColumn"]{min-width:min(100%,120px)}
-/* KPI rows: never squeeze a tile below a readable width - 4 across, then 2x2, then 2-up on phones */
-[data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] > div > [data-testid="stElementContainer"] [data-testid="stMetric"]) > [data-testid="stColumn"]{min-width:min(100%,190px)}
+hr{border-color:#e5e7eb !important;margin:.6rem 0 1rem !important}
 /* ---------- cards: every content block sits in one ---------- */
-[class*="st-key-ci-card"]{background:#fff;border:1px solid #e4e8ec !important;border-radius:14px !important;
-  box-shadow:0 1px 2px rgba(16,24,40,.04),0 1px 3px rgba(16,24,40,.03);padding:16px 18px 14px !important}
-[class*="st-key-ci-attn"]{background:#fffdf7;border:1px solid #f3e3bd !important;border-left:4px solid #f2a600 !important;
-  border-radius:12px !important;padding:10px 16px !important}
-[data-testid="stMetric"]{background:#fff;border-color:#e4e8ec !important;border-radius:14px !important;
-  box-shadow:0 1px 2px rgba(16,24,40,.04);min-height:128px;padding:14px 16px !important}
-[data-testid="stMetricLabel"] p{font-weight:600;color:#5c6773;font-size:.84rem}
-[data-testid="stMetricValue"]{letter-spacing:-.02em;font-weight:650}
-[data-testid="stMetricDelta"]{font-size:.8rem}
+[class*="st-key-ci-card"]{background:#fff;border:1px solid #e5e7eb !important;border-radius:12px !important;
+  box-shadow:none;padding:16px 18px 14px !important}
+[class*="st-key-ci-attn"]{background:#fffbf2;border:1px solid #efe3c8 !important;border-left:3px solid #d59a1c !important;
+  border-radius:10px !important;padding:10px 16px !important}
+/* ---------- KPI tiles (plain HTML: no chart engine per tile, so they paint instantly) ---------- */
+.ci-kpi{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:14px 16px 12px;height:100%;min-height:100px;
+  display:flex;flex-direction:column;gap:2px;box-sizing:border-box}
+.ci-kpi-label{font-size:.8rem;font-weight:600;color:#5b6570;display:flex;align-items:center;gap:5px;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ci-kpi-help{display:inline-flex;width:14px;height:14px;border-radius:50%;border:1px solid #c5cad0;color:#8a939c;
+  font-size:9px;font-weight:700;align-items:center;justify-content:center;cursor:help;flex:0 0 auto}
+.ci-kpi-value{font-size:1.75rem;font-weight:650;letter-spacing:-.02em;color:#17202a;line-height:1.3;
+  font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ci-kpi-alt{font-size:.78rem;color:#8a939c;font-variant-numeric:tabular-nums;margin-top:-1px}
+.ci-kpi-delta{font-size:.78rem;color:#5b6570;line-height:1.35}
+.ci-kpi-delta b{font-weight:650}
+.ci-kpi-delta .bad{color:#a8322b}.ci-kpi-delta .good{color:#1f6b3d}.ci-kpi-delta .flat{color:#5b6570}
+.ci-kpi svg{margin-top:auto;display:block;width:100%;height:28px}
 /* ---------- type scale ---------- */
-.ci-title{font-size:1.55rem;font-weight:700;letter-spacing:-.02em;margin:0;line-height:1.2;color:#18212b}
-.ci-sub{color:#5c6773;font-size:.92rem;margin:3px 0 2px}
-.ci-h{font-size:1rem;font-weight:650;margin:0 0 1px;color:#18212b;letter-spacing:-.005em}
-.ci-cap{color:#5c6773;font-size:.82rem;margin:0 0 10px;line-height:1.4}
-.ci-note{color:#5c6773;font-size:.82rem}
-.ci-kicker{font-size:.72rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:#8d97a1;margin:18px 0 6px}
+.ci-title{font-size:1.5rem;font-weight:700;letter-spacing:-.02em;margin:0;line-height:1.2;color:#17202a}
+.ci-sub{color:#5b6570;font-size:.92rem;margin:3px 0 2px}
+.ci-h{font-size:.98rem;font-weight:650;margin:0 0 1px;color:#17202a;letter-spacing:-.005em}
+.ci-cap{color:#5b6570;font-size:.82rem;margin:0 0 10px;line-height:1.4}
+.ci-note{color:#5b6570;font-size:.82rem}
+.ci-kicker{font-size:.7rem;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:#8a939c;margin:18px 0 6px}
+/* ---------- segmented controls: a grey track with a white thumb ---------- */
+[data-testid="stButtonGroup"] [data-baseweb="button-group"]{background:#eceef1;border-radius:9px;padding:2px;gap:2px;
+  width:fit-content;max-width:100%;flex-wrap:wrap}
+[data-testid="stButtonGroup"] button[kind^="segmented_control"]{border:0 !important;background:transparent;border-radius:7px !important;
+  min-height:30px;padding:2px 12px;color:#5b6570;box-shadow:none}
+[data-testid="stButtonGroup"] button[kind^="segmented_control"]:hover{color:#17202a;background:rgba(255,255,255,.55)}
+[data-testid="stButtonGroup"] button[kind="segmented_controlActive"]{background:#fff !important;color:#17202a !important;
+  box-shadow:0 1px 2px rgba(16,24,40,.08),0 0 0 1px rgba(16,24,40,.04) !important}
+[data-testid="stButtonGroup"] button[kind^="segmented_control"] p{font-size:.86rem;font-weight:600}
+[data-testid="stPopoverButton"], [data-testid="stBaseButton-secondary"]{border-radius:8px}
 /* ---------- small components ---------- */
-.ci-badge{display:inline-block;padding:1px 8px;border-radius:999px;font-size:.72rem;font-weight:650;margin-right:6px;vertical-align:1px;white-space:nowrap}
-.ci-rec-title{font-weight:650;font-size:.97rem;line-height:1.35;color:#18212b}
-.ci-rec-why{color:#5c6773;font-size:.86rem;line-height:1.45;margin-top:2px}
-.ci-impact{font-weight:700;font-size:1.05rem;text-align:right;color:#18212b}
-.ci-impact small{display:block;font-weight:500;color:#5c6773;font-size:.75rem}
-.ci-empty{border:1px dashed #cfd6dd;border-radius:12px;padding:18px;color:#5c6773;font-size:.9rem;background:#fafbfc}
-.ci-empty b{color:#18212b;display:block;margin-bottom:2px}
-.ci-mover{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid #eef1f4;font-size:.9rem}
+.ci-badge{display:inline-flex;align-items:center;gap:5px;padding:1px 8px 1px 7px;border-radius:999px;font-size:.72rem;
+  font-weight:650;margin-right:6px;vertical-align:1px;white-space:nowrap}
+.ci-badge::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;opacity:.9}
+.ci-chip{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;background:#fff;
+  border:1px solid #e5e7eb;font-size:.78rem;color:#5b6570;white-space:nowrap;margin:0 6px 4px 0}
+.ci-chip b{color:#17202a;font-weight:650}
+.ci-rec-title{font-weight:650;font-size:.97rem;line-height:1.35;color:#17202a}
+.ci-rec-why{color:#5b6570;font-size:.86rem;line-height:1.45;margin-top:2px}
+.ci-impact{font-weight:700;font-size:1.05rem;text-align:right;color:#17202a;font-variant-numeric:tabular-nums}
+.ci-impact small{display:block;font-weight:500;color:#5b6570;font-size:.75rem}
+.ci-empty{border:1px dashed #d4d8dd;border-radius:12px;padding:18px;color:#5b6570;font-size:.9rem;background:#fafbfc}
+.ci-empty b{color:#17202a;display:block;margin-bottom:2px}
+.ci-mover{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid #f0f1f3;font-size:.9rem}
 .ci-mover:last-child{border-bottom:0}
 .ci-mover span:last-child{font-variant-numeric:tabular-nums;white-space:nowrap}
 .ci-alert{padding:6px 0;font-size:.9rem;line-height:1.5}
-.ci-up{color:#c4302f}.ci-down{color:#006c10}
+.ci-up{color:#a8322b}.ci-down{color:#1f6b3d}
 .ci-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px;vertical-align:1px}
+.ci-side-note{font-size:.84rem;color:#5b6570;line-height:1.45;padding:2px 2px 6px}
+.ci-side-note b{color:#17202a}
+.ci-kv{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;font-size:.88rem;margin:2px 0 6px}
+.ci-kv span{color:#5b6570}.ci-kv b{color:#17202a;font-weight:600;font-variant-numeric:tabular-nums}
+[data-testid="stCode"] pre{border-radius:8px !important;font-size:.8rem !important}
 /* ---------- chart tooltip ---------- */
-#vg-tooltip-element.vg-tooltip{font-family:"Source Sans",sans-serif;font-size:12.5px;border:1px solid #e4e8ec;border-radius:10px;
-  box-shadow:0 6px 20px rgba(16,24,40,.12);padding:8px 10px;color:#18212b;background:#fff}
-#vg-tooltip-element.vg-tooltip td.key{color:#5c6773;font-weight:500;padding-right:10px}
+#vg-tooltip-element.vg-tooltip{font-family:"Source Sans",sans-serif;font-size:12.5px;border:1px solid #e5e7eb;border-radius:10px;
+  box-shadow:0 8px 24px rgba(16,24,40,.10);padding:8px 10px;color:#17202a;background:#fff}
+#vg-tooltip-element.vg-tooltip td.key{color:#5b6570;font-weight:500;padding-right:10px}
 #vg-tooltip-element.vg-tooltip td.value{font-weight:650;font-variant-numeric:tabular-nums}
 /* ---------- tables ---------- */
 [data-testid="stDataFrame"]{border-radius:10px}
+/* KPI tiles in one row share one height */
+[data-testid="stColumn"]:has(> div > [data-testid="stElementContainer"]:only-child .ci-kpi) > div,
+[data-testid="stElementContainer"]:only-child:has(.ci-kpi), [data-testid="stElementContainer"]:only-child:has(.ci-kpi) > div,
+[data-testid="stElementContainer"]:only-child:has(.ci-kpi) [data-testid="stMarkdownContainer"],
+[data-testid="stElementContainer"]:only-child:has(.ci-kpi) [data-testid="stMarkdownContainer"] > div{height:100%}
+/* KPI rows: never squeeze a tile below a readable width - 4 across, then 2x2, then 2-up on phones */
+[data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] > div > [data-testid="stElementContainer"] .ci-kpi) > [data-testid="stColumn"]{min-width:min(100%,190px)}
 /* ---------- responsive ---------- */
-@media (max-width:1100px){.block-container{padding-left:1.4rem;padding-right:1.4rem}
-  [data-testid="stMetricValue"]{font-size:1.85rem}}
+@media (max-width:1100px){.block-container{padding-left:1.4rem;padding-right:1.4rem}.ci-kpi-value{font-size:1.6rem}}
 @media (max-width:760px){
-  .block-container{padding-top:2.4rem;padding-left:.75rem;padding-right:.75rem}
+  .block-container{padding-top:2.2rem;padding-left:.75rem;padding-right:.75rem}
   .ci-title{font-size:1.3rem}.ci-sub{font-size:.86rem}
-  [data-testid="stButtonGroup"] > div:last-child{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;padding-bottom:2px}
-  [data-testid="stButtonGroup"] > div:last-child::-webkit-scrollbar{display:none}
+  [data-testid="stButtonGroup"] [data-baseweb="button-group"]{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;width:auto}
+  [data-testid="stButtonGroup"] [data-baseweb="button-group"]::-webkit-scrollbar{display:none}
   [data-testid="stButtonGroup"] button{flex:0 0 auto}
   [class*="st-key-ci-card"]{padding:12px 12px 10px !important;border-radius:12px !important}
-  [data-testid="stMetric"]{min-height:108px}
-  [data-testid="stMetricValue"]{font-size:1.6rem}
+  .ci-kpi{min-height:104px;padding:12px}
   .ci-impact{text-align:left}
 }
 @media (max-width:640px){
   /* side-by-side panels stack into one column; KPI tiles stay two-up */
   [data-testid="stColumn"]{min-width:100%}
-  [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] > div > [data-testid="stElementContainer"] [data-testid="stMetric"]) > [data-testid="stColumn"]{min-width:calc(50% - .6rem)}
-  [data-testid="stMetricLabel"] *, [data-testid="stMetricDelta"] *{white-space:normal !important;overflow:visible !important;text-overflow:clip !important}
-  [data-testid="stMetric"]{padding:12px 12px !important}
-  [data-testid="stMetricValue"]{font-size:1.45rem}
+  [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] > div > [data-testid="stElementContainer"] .ci-kpi) > [data-testid="stColumn"]{min-width:calc(50% - .6rem)}
+  .ci-kpi-label{white-space:normal}
+  .ci-kpi-value{font-size:1.4rem}
 }
 </style>
 """
@@ -186,6 +234,11 @@ SERVICE_LABELS = {
     "SNOWFLAKE_INTELLIGENCE": "Snowflake Intelligence", "REPLICATION": "Replication",
     "DATA_QUALITY_MONITORING": "Data quality (DMF)",
 }
+
+# The big services keep one colour everywhere (largest first, so the dominant series is the calm blue).
+SERVICE_COLORS = {"Warehouses": SERIES[0], "Cloud services": SERIES[4], "Containers (SPCS)": SERIES[3],
+                  "Cortex AI functions": SERIES[2], "Snowpipe": SERIES[1], "Auto-clustering": SERIES[6],
+                  "Cortex Code (Snowsight)": SERIES[7], "Cortex Search": SERIES[5]}
 
 
 def isna(v):
@@ -374,12 +427,67 @@ def _normalize(df):
     return out
 
 
+def _sql(sql):
+    """Run one statement on the app connection and return a DataFrame.
+    Uses a plain cursor: no second cache layer (st.connection.query would pickle every result into its
+    own cache as well) and safe to call from several threads at once. SHOW commands fall back to fetchall."""
+    conn = _connect()
+    cur = conn.cursor()
+    try:
+        cur.execute(sql)
+        try:
+            df = cur.fetch_pandas_all()
+        except Exception:
+            rows = cur.fetchall()
+            df = pd.DataFrame(rows, columns=[d[0] for d in cur.description])
+        df.columns = [str(c).upper() for c in df.columns]
+        return df
+    finally:
+        try:
+            cur.close()
+        except Exception:
+            pass
+
+
+SNAPSHOT_SCHEMA = SCHEMA + "_SNAPSHOT"
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _fresh_snapshots(role, source):
+    """Views that have a snapshot table refreshed in the last 30 hours (read instead of the live view)."""
+    if source == "demo" or USE_SNAPSHOTS != "auto":
+        return {}
+    db, sch = SNAPSHOT_SCHEMA.split(".")
+    try:
+        df = _sql(f"SELECT TABLE_NAME, LAST_ALTERED FROM {db}.INFORMATION_SCHEMA.TABLES "
+                  f"WHERE TABLE_SCHEMA = '{sch}' AND LAST_ALTERED >= DATEADD(hour, -30, CURRENT_TIMESTAMP())")
+        return {str(r.TABLE_NAME).upper(): str(r.LAST_ALTERED)[:16] for r in df.itertuples()}
+    except Exception:
+        return {}
+
+
+def fetch_window(view, start, end):
+    """The window actually read for a request: snapped to a fixed window ending today when it fits."""
+    if VIEWS.get(view) is None or start is None:
+        return None, None
+    t = today_utc()
+    for days in FETCH_WINDOWS:
+        s = t - timedelta(days=days - 1)
+        if start >= s and end <= t:
+            return s, t
+    return start, end
+
+
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False, max_entries=500)
 def _fetch(view, start, end, role, source):
     """One cached read per (view, window, role). Shared by every viewer."""
     t0 = time.perf_counter()
     col = VIEWS[view]
+    served = "Sample data"
     if source == "demo":
+        lag = float(os.environ.get("CI_DEMO_LATENCY", "0") or 0)  # lets the test rig mimic warehouse latency
+        if lag:
+            time.sleep(lag)
         df = demo_catalog(today_utc().isoformat()).get(view, pd.DataFrame()).copy()
         if col and col in df.columns and start is not None:
             d = pd.to_datetime(df[col])
@@ -387,13 +495,22 @@ def _fetch(view, start, end, role, source):
     else:
         if not re.fullmatch(r"[A-Z_][A-Z0-9_]*\.[A-Z_][A-Z0-9_]*", SCHEMA.upper()):
             raise ValueError("Invalid schema name")
-        sql = f"SELECT * FROM {SCHEMA}.{view}"
+        snaps = _fresh_snapshots(role, source)
+        src, served = (f"{SNAPSHOT_SCHEMA}.{view}", f"Snapshot {snaps[view]}") if view in snaps else (f"{SCHEMA}.{view}", "Live view")
+        sql = f"SELECT * FROM {src}"
         if col and start is not None:
             # start/end are datetime.date objects created by the app, never user text.
             sql += f" WHERE {col} >= '{start:%Y-%m-%d}'::DATE AND {col} < '{end + timedelta(days=1):%Y-%m-%d}'::DATE"
-        df = _connect().query(sql, ttl=0)
+        try:
+            df = _sql(sql)
+        except Exception as exc:
+            if "connection" in str(exc).lower() and "closed" in str(exc).lower():
+                _connect().reset()
+                df = _sql(sql)
+            else:
+                raise
     df = _normalize(df)
-    return df, round(time.perf_counter() - t0, 3), datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+    return df, round(time.perf_counter() - t0, 3), datetime.now(timezone.utc).strftime("%H:%M:%S UTC"), served
 
 
 @st.cache_resource(show_spinner=False)
@@ -402,8 +519,62 @@ def _slow_views():
     return {}
 
 
+@st.cache_resource(show_spinner=False)
+def _page_plans():
+    """Shared by every session: page -> the (view, window days) it read last time. Used to read a page's
+    views side by side before the page draws."""
+    return {}
+
+
+def _plan_key(view, start, end):
+    s, e = fetch_window(view, start, end)
+    if s is None:
+        return (view, None)
+    return (view, (today_utc() - s).days + 1) if e == today_utc() else (view, (s.isoformat(), e.isoformat()))
+
+
+def prefetch_page(page):
+    """Read every view this page used last time, in parallel, so the page then draws from cache."""
+    plan = _page_plans().get(page)
+    if not plan or PARALLEL_READS <= 1:
+        return 0
+    role, source = session_context()[1], backend()
+    t = today_utc()
+    jobs = []
+    for view, w in plan:
+        if view not in VIEWS or (_slow_views().get(view) and time.time() - _slow_views()[view][0] < SLOW_RETRY_S):
+            continue
+        if w is None:
+            jobs.append((view, None, None))
+        elif isinstance(w, int):
+            jobs.append((view, t - timedelta(days=w - 1), t))
+        else:
+            jobs.append((view, date.fromisoformat(w[0]), date.fromisoformat(w[1])))
+    if len(jobs) < 2:
+        return 0
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
+        ctx = get_script_run_ctx()
+    except Exception:
+        return 0
+
+    def one(job):
+        add_script_run_ctx(threading.current_thread(), ctx)
+        try:
+            _fetch(job[0], job[1], job[2], role, source)
+        except Exception as exc:
+            if any(w in str(exc).lower() for w in ("timeout", "timed out", "canceled", "cancelled")):
+                _slow_views()[job[0]] = (time.time(), f"{type(exc).__name__}: {str(exc)[:160]}")
+
+    with ThreadPoolExecutor(max_workers=PARALLEL_READS) as pool:
+        list(pool.map(one, jobs))
+    return len(jobs)
+
+
 def load(view, start=None, end=None):
-    """Read a view for a date window. Never raises; failures are recorded for Data health."""
+    """Read a view for a date window. Never raises; failures are recorded for Data health.
+    The read itself covers a fixed window (fetch_window) and is cached; the requested window is cut from it."""
     if view not in VIEWS:
         raise KeyError(view)
     registry = st.session_state.setdefault("_loads", {})
@@ -411,6 +582,9 @@ def load(view, start=None, end=None):
     key = (view, start, end)
     if key in failed and time.time() - failed[key][0] < FAILURE_TTL:
         return pd.DataFrame()
+    page = st.session_state.get("_page")
+    if page and st.session_state.get("_full_run"):  # section switches (fragment reruns) don't widen the plan
+        _page_plans().setdefault(page, set()).add(_plan_key(view, start, end))
     slow = _slow_views().get(view)
     if slow and time.time() - slow[0] < SLOW_RETRY_S:
         # Someone waited QUERY_TIMEOUT_S for this view moments ago; don't make this viewer wait again.
@@ -421,9 +595,15 @@ def load(view, start=None, end=None):
         return pd.DataFrame()
     t0 = time.perf_counter()
     try:
-        df, db_seconds, fetched = _fetch(view, start, end, session_context()[1], backend())
-        took = time.perf_counter() - t0
+        fs, fe = fetch_window(view, start, end)
+        memo = st.session_state.setdefault("_run_memo", {})  # one unpickle per read, reused for 2 minutes
+        mk = (view, fs, fe)
+        if mk not in memo or time.time() - memo[mk][0] > 120:
+            memo[mk] = (time.time(), _fetch(view, fs, fe, session_context()[1], backend()))
+        full, db_seconds, fetched, served = memo[mk][1]
         col = VIEWS[view]
+        df = between(full, col, start, end) if (col and start is not None and (fs, fe) != (start, end)) else full.copy()
+        took = time.perf_counter() - t0
         latest = None
         if col and col in df.columns and not df.empty:
             latest = pd.to_datetime(df[col]).max()
@@ -431,7 +611,7 @@ def load(view, start=None, end=None):
                           "Window": f"{start} → {end}" if start else "Fixed / snapshot",
                           "Latest data": latest.date().isoformat() if latest is not None and pd.notna(latest) else "",
                           "Query seconds": db_seconds, "This view seconds": round(took, 3),
-                          "Served from": "Cache" if took < 0.05 else "Snowflake" if not is_demo() else "Sample data",
+                          "Served from": ("Cache · " if took < 0.05 else "") + served,
                           "Fetched": fetched, "Error": ""}
         failed.pop(key, None)
         _slow_views().pop(view, None)
@@ -524,8 +704,15 @@ class Filters:
         ss = st.session_state
         self.label = ss.get("f_period", DEFAULT_PERIOD) or DEFAULT_PERIOD
         self.compare = bool(ss.get("f_compare", True))
-        self.usd = ss.get("f_unit", "Credits") == "USD"
-        self.rate = float(ss.get("f_rate", 3.0) or 3.0)
+        self.usd = ss.get("f_unit", "Credits") in ("USD", "Money")
+        self.rate_mode = ss.get("f_rate_mode", "Auto") or "Auto"
+        if self.rate_mode == "Manual":
+            self.rate, self.rate_from = float(ss.get("f_rate", 3.0) or 3.0), "set by you"
+        else:
+            self.rate, self.rate_from = auto_rate()
+        self.rate_known = True
+        self.currency = account_profile().get("currency") or "USD"
+        self.sym = CURRENCY_SYMBOLS.get(self.currency, self.currency + " ")
         self.today = today_utc()
         self.start, self.end, self.pstart, self.pend = period_bounds(
             self.label, self.today, ss.get("f_custom"))
@@ -561,18 +748,21 @@ def _compact(v, digits=1):
     return f"{v:,.3f}".rstrip("0").rstrip(".")
 
 
+CURRENCY_SYMBOLS = {"USD": "$", "EUR": "€", "GBP": "£", "JPY": "¥", "AUD": "A$", "CAD": "C$", "INR": "₹", "CHF": "CHF "}
+
+
 def money(credits, f=None, compact=True):
     f = f or Filters()
     v = numv(credits)
     if f.usd:
         v *= f.rate
-        return "$" + (_compact(v) if compact else f"{v:,.2f}")
+        return f.sym + (_compact(v) if compact else f"{v:,.2f}")
     return (_compact(v) if compact else f"{v:,.2f}") + " cr"
 
 
 def unit_title(f=None):
     f = f or Filters()
-    return "USD (estimated)" if f.usd else "Credits"
+    return f.currency if f.usd else "Credits"
 
 
 def scale(series_or_value, f=None):
@@ -599,6 +789,236 @@ def sql_ident(name):
     """Quote an identifier for generated SQL only when needed."""
     s = str(name)
     return s if re.fullmatch(r"[A-Z_][A-Z0-9_$]*", s) else '"' + s.replace('"', '""') + '"'
+
+
+# -----------------------------------------------------------------------------
+# Account profile: edition, contract type and the real price of a credit
+# -----------------------------------------------------------------------------
+# Read once (shared by every viewer, refreshed every 6 hours) from the most exact source the
+# app's role can see, so nobody has to look up the dollar rate by hand:
+#   1. ORGANIZATION_USAGE.RATE_SHEET_DAILY       contract rate per credit, per service, after discounts
+#   2. ORGANIZATION_USAGE.USAGE_IN_CURRENCY_DAILY what was actually billed per credit, and from which
+#                                                 balance (free usage / capacity / rollover / overage)
+#   3. ORGANIZATION_USAGE.ACCOUNTS               edition
+#   4. ORGANIZATION_USAGE.REMAINING_BALANCE_DAILY + CONTRACT_ITEMS  capacity left and contract end
+#   5. No organization access: edition inferred from account settings, list price for that edition.
+PROFILE_TTL = 6 * 3600
+LIST_PRICE = {"Standard": 2.0, "Enterprise": 3.0, "Business Critical": 4.0, "Virtual Private Snowflake": 6.0}
+EDITION_NAMES = {"STANDARD": "Standard", "ENTERPRISE": "Enterprise", "BUSINESS_CRITICAL": "Business Critical",
+                 "BUSINESS CRITICAL": "Business Critical", "VPS": "Virtual Private Snowflake",
+                 "VIRTUAL_PRIVATE_SNOWFLAKE": "Virtual Private Snowflake", "ENTERPRISE_PLUS": "Enterprise"}
+
+
+def _edition_name(v):
+    s = str(v or "").strip()
+    return EDITION_NAMES.get(s.upper().replace("-", "_"), s.title() if s else None)
+
+
+def _cloud_of(region):
+    r = str(region or "").upper()
+    r = r.split(".")[-1]
+    return ("AWS" if r.startswith("AWS") else "Azure" if r.startswith("AZURE") else "Google Cloud" if r.startswith("GCP") else None), r
+
+
+def _demo_profile():
+    today = today_utc()
+    return {
+        "source": "Sample data", "account": "DEMO_ACCOUNT", "locator": "XY12345", "org": "DEMO_ORG",
+        "region": "AWS_US_EAST_1", "cloud": "AWS", "edition": "Enterprise", "edition_from": "organization accounts",
+        "contract": "Capacity", "contract_note": "Pre-purchased capacity, drawn down daily",
+        "currency": "USD", "rate": 2.62, "rate_from": "contract rate sheet",
+        "rate_note": "Effective contract rate for warehouse compute, after discounts.",
+        "billed_rate": 2.61, "list_rate": 3.0, "storage_rate_tb": 23.0,
+        "service_rates": {"WAREHOUSE_METERING": 2.62, "AI_SERVICES": 2.62, "SERVERLESS_TASK": 2.62,
+                          "SNOWPIPE": 2.62, "AUTO_CLUSTERING": 2.62},
+        "balance_mix": {"capacity": 0.97, "overage": 0.03},
+        "capacity_left": 184_200.0, "free_left": 0.0, "rollover_left": 0.0, "on_demand_owed": 0.0,
+        "contract_end": today + timedelta(days=203), "contract_amount": 420_000.0,
+        "daily_burn": 742.0, "trial_days_left": None,
+        "checks": [("Organization accounts", True, "Edition read"), ("Rate sheet", True, "Contract rate read"),
+                   ("Billed usage", True, "30 days read"), ("Remaining balance", True, "Read"),
+                   ("Contract items", True, "Read")],
+    }
+
+
+@st.cache_data(ttl=PROFILE_TTL, show_spinner=False)
+def _account_profile(role, source):
+    if source == "demo":
+        return _demo_profile()
+    from concurrent.futures import ThreadPoolExecutor
+    org = "SNOWFLAKE.ORGANIZATION_USAGE"
+    queries = {
+        "ctx": "SELECT CURRENT_ACCOUNT() AS LOCATOR, CURRENT_ACCOUNT_NAME() AS NAME, "
+               "CURRENT_ORGANIZATION_NAME() AS ORG, CURRENT_REGION() AS REGION",
+        "acct": f"SELECT EDITION, REGION, CREATED_ON FROM {org}.ACCOUNTS "
+                f"WHERE ACCOUNT_NAME = CURRENT_ACCOUNT_NAME() ORDER BY CREATED_ON DESC LIMIT 1",
+        "rate": f"SELECT DATE, SERVICE_TYPE, RATING_TYPE, SERVICE_LEVEL, CURRENCY, EFFECTIVE_RATE "
+                f"FROM {org}.RATE_SHEET_DAILY WHERE ACCOUNT_LOCATOR = CURRENT_ACCOUNT() "
+                f"AND DATE >= DATEADD(day, -14, CURRENT_DATE())",
+        "bill": f"SELECT RATING_TYPE, BALANCE_SOURCE, SERVICE_LEVEL, CURRENCY, SUM(USAGE) AS USAGE, "
+                f"SUM(USAGE_IN_CURRENCY) AS AMOUNT FROM {org}.USAGE_IN_CURRENCY_DAILY "
+                f"WHERE ACCOUNT_LOCATOR = CURRENT_ACCOUNT() AND USAGE_DATE >= DATEADD(day, -30, CURRENT_DATE()) "
+                f"GROUP BY 1, 2, 3, 4",
+        "burn": f"SELECT SUM(USAGE_IN_CURRENCY) AS AMOUNT, COUNT(DISTINCT USAGE_DATE) AS DAYS "
+                f"FROM {org}.USAGE_IN_CURRENCY_DAILY WHERE USAGE_DATE >= DATEADD(day, -30, CURRENT_DATE()) "
+                f"AND BALANCE_SOURCE IN ('capacity', 'rollover', 'free usage')",
+        "bal": f"SELECT DATE, CURRENCY, FREE_USAGE_BALANCE, CAPACITY_BALANCE, ROLLOVER_BALANCE, "
+               f"ON_DEMAND_CONSUMPTION_BALANCE FROM {org}.REMAINING_BALANCE_DAILY "
+               f"WHERE DATE >= DATEADD(day, -10, CURRENT_DATE()) ORDER BY DATE DESC LIMIT 1",
+        "contract": f"SELECT CONTRACT_ITEM, START_DATE, END_DATE, CURRENCY, AMOUNT FROM {org}.CONTRACT_ITEMS "
+                    f"WHERE END_DATE IS NULL OR END_DATE >= CURRENT_DATE()",
+        "retention": "SHOW PARAMETERS LIKE 'DATA_RETENTION_TIME_IN_DAYS' IN ACCOUNT",
+    }
+
+    def run(item):
+        k, q = item
+        try:
+            return k, _sql(q), None
+        except Exception as exc:
+            return k, None, str(exc).split("\n")[0][:140]
+
+    # The org views answer in a second or two each; asking them side by side keeps the first page fast.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        res = {k: (df, err) for k, df, err in pool.map(run, queries.items())}
+
+    def ok(k):
+        df = res[k][0]
+        return df is not None and not df.empty
+
+    p = {"source": "Snowflake", "checks": [], "service_rates": {}, "balance_mix": {}, "currency": "USD",
+         "rate": None, "rate_from": None, "rate_note": "", "billed_rate": None, "list_rate": None,
+         "storage_rate_tb": None, "edition": None, "edition_from": None, "contract": "Unknown",
+         "contract_note": "", "capacity_left": None, "free_left": None, "rollover_left": None,
+         "on_demand_owed": None, "contract_end": None, "contract_amount": None, "daily_burn": None,
+         "trial_days_left": None}
+    if ok("ctx"):
+        r = res["ctx"][0].iloc[0]
+        p.update(account=txt(r.get("NAME")), locator=txt(r.get("LOCATOR")), org=txt(r.get("ORG")),
+                 region=txt(r.get("REGION")))
+    p["cloud"], p["region_code"] = _cloud_of(p.get("region"))
+
+    # Edition
+    created = None
+    if ok("acct"):
+        r = res["acct"][0].iloc[0]
+        p["edition"], p["edition_from"] = _edition_name(r.get("EDITION")), "organization accounts"
+        created = pd.to_datetime(r.get("CREATED_ON"), errors="coerce", utc=True)
+    p["checks"].append(("Organization accounts", ok("acct"), "Edition read" if ok("acct") else res["acct"][1] or "No rows"))
+
+    # Contract rate per credit (after discounts), per service
+    if ok("rate"):
+        rs = res["rate"][0]
+        rs = rs[pd.to_datetime(rs["DATE"]) == pd.to_datetime(rs["DATE"]).max()]
+        comp = rs[rs["RATING_TYPE"].astype(str).str.lower().eq("compute")]
+        comp = comp[pd.to_numeric(comp["EFFECTIVE_RATE"], errors="coerce") > 0]
+        if not comp.empty:
+            rates = comp.groupby(comp["SERVICE_TYPE"].astype(str).str.upper())["EFFECTIVE_RATE"].median().astype(float)
+            p["service_rates"] = rates.round(4).to_dict()
+            p["rate"] = float(rates.get("WAREHOUSE_METERING", rates.median()))
+            p["rate_from"] = "contract rate sheet"
+            p["rate_note"] = "Effective contract rate for warehouse compute, after discounts."
+            p["currency"] = txt(comp["CURRENCY"].iloc[0], "USD")
+            p["edition"] = p["edition"] or _edition_name(comp["SERVICE_LEVEL"].iloc[0])
+            p["edition_from"] = p["edition_from"] or "rate sheet"
+        stor = rs[rs["RATING_TYPE"].astype(str).str.lower().eq("storage")]
+        if not stor.empty:
+            p["storage_rate_tb"] = float(pd.to_numeric(stor["EFFECTIVE_RATE"], errors="coerce").median())
+    p["checks"].append(("Rate sheet", ok("rate"), "Contract rate read" if ok("rate") else res["rate"][1] or "No rows"))
+
+    # What was really billed, and from which balance
+    if ok("bill"):
+        b = res["bill"][0]
+        comp = b[b["RATING_TYPE"].astype(str).str.lower().eq("compute")]
+        u, a = float(pd.to_numeric(comp["USAGE"]).sum()), float(pd.to_numeric(comp["AMOUNT"]).sum())
+        if u > 0 and a > 0:
+            p["billed_rate"] = a / u
+            if not p["rate"]:
+                p["rate"], p["rate_from"] = a / u, "billed usage"
+                p["rate_note"] = "Billed amount per compute credit over the last 30 days."
+        amt = b.groupby(b["BALANCE_SOURCE"].astype(str).str.lower())["AMOUNT"].sum().astype(float)
+        tot = amt.clip(lower=0).sum()
+        if tot > 0:
+            p["balance_mix"] = (amt.clip(lower=0) / tot).round(3).to_dict()
+        p["currency"] = txt(b["CURRENCY"].dropna().iloc[0], p["currency"]) if b["CURRENCY"].notna().any() else p["currency"]
+        p["edition"] = p["edition"] or _edition_name(b["SERVICE_LEVEL"].dropna().iloc[0]) if b["SERVICE_LEVEL"].notna().any() else p["edition"]
+    p["checks"].append(("Billed usage", ok("bill"), "30 days read" if ok("bill") else res["bill"][1] or "No rows"))
+
+    # Balances and contract
+    if ok("bal"):
+        r = res["bal"][0].iloc[0]
+        p.update(free_left=numv(r.get("FREE_USAGE_BALANCE")), capacity_left=numv(r.get("CAPACITY_BALANCE")),
+                 rollover_left=numv(r.get("ROLLOVER_BALANCE")), on_demand_owed=abs(numv(r.get("ON_DEMAND_CONSUMPTION_BALANCE"))))
+    p["checks"].append(("Remaining balance", ok("bal"), "Read" if ok("bal") else res["bal"][1] or "No rows"))
+    if ok("contract"):
+        c = res["contract"][0]
+        cap = c[c["CONTRACT_ITEM"].astype(str).str.lower().str.contains("capacity")]
+        if not cap.empty:
+            p["contract_end"] = pd.to_datetime(cap["END_DATE"]).max().date()
+            p["contract_amount"] = float(pd.to_numeric(cap["AMOUNT"]).sum())
+    p["checks"].append(("Contract items", ok("contract"), "Read" if ok("contract") else res["contract"][1] or "No rows"))
+    if ok("burn"):
+        r = res["burn"][0].iloc[0]
+        days = numv(r.get("DAYS"))
+        if days > 0:
+            p["daily_burn"] = numv(r.get("AMOUNT")) / days
+
+    # Contract type
+    mix = p["balance_mix"]
+    has_cap = (mix.get("capacity", 0) + mix.get("rollover", 0)) > 0 or numv(p["capacity_left"]) > 0 or p["contract_amount"]
+    if has_cap:
+        p["contract"] = "Capacity"
+        p["contract_note"] = "Pre-purchased capacity, drawn down daily" + (
+            "; some usage is billed as overage" if mix.get("overage", 0) > 0.01 else "")
+    elif mix.get("free usage", 0) > 0.5 or numv(p["free_left"]) > 0:
+        p["contract"] = "Trial"
+        p["contract_note"] = "Running on free usage credits"
+        if created is not None and pd.notna(created):
+            p["trial_days_left"] = max(0, 30 - (pd.Timestamp(today_utc(), tz="UTC") - created).days)
+    elif mix.get("overage", 0) > 0 or p["billed_rate"]:
+        p["contract"] = "On demand"
+        p["contract_note"] = "Pay as you go, invoiced monthly at on-demand prices"
+
+    # No organization access: infer the edition from settings only Enterprise and above allow.
+    if not p["edition"] and ok("retention"):
+        try:
+            v = res["retention"][0]
+            val = numv(v[v.columns[v.columns.str.contains("VALUE")][0]].iloc[0])
+            if val > 1:
+                p["edition"], p["edition_from"] = "Enterprise", "inferred (time travel over 1 day needs Enterprise or higher)"
+        except Exception:
+            pass
+    if p["edition"]:
+        p["list_rate"] = LIST_PRICE.get(p["edition"])
+    if not p["rate"]:
+        p["rate"] = p["list_rate"]
+        if p["rate"]:
+            p["rate_from"] = "list price"
+            p["rate_note"] = (f"On-demand list price for {p['edition']} in AWS US East. Your region or contract may differ; "
+                              f"grant ORGANIZATION_USAGE access for the exact rate.")
+    return p
+
+
+def account_profile():
+    """The account profile for this app, or a minimal one if it cannot be read. Never raises."""
+    try:
+        return _account_profile(session_context()[1], backend())
+    except Exception as exc:
+        return {"source": "unknown", "checks": [("Profile", False, f"{type(exc).__name__}")], "rate": None,
+                "rate_from": None, "contract": "Unknown", "edition": None, "service_rates": {}, "balance_mix": {},
+                "currency": "USD"}
+
+
+def auto_rate():
+    """(rate, label) the app uses for USD when the viewer has not set one."""
+    p = account_profile()
+    if p.get("rate"):
+        return float(p["rate"]), p.get("rate_from") or "detected"
+    return 3.0, "default (Enterprise list price)"
+
+
+def storage_price_tb():
+    """Storage price per TB-month: the contract rate when readable, otherwise the AWS US on-demand list price."""
+    return float(account_profile().get("storage_rate_tb") or STORAGE_USD_PER_TB)
 
 
 # =============================================================================
@@ -1421,17 +1841,68 @@ def empty_for(view, f=None, what="data"):
         empty(f"No {what} recorded", f"{view} returned no rows for this account.")
 
 
-def kpi(label, value, delta=None, help=None, spark=None, good_when="down"):
-    kwargs = dict(delta=delta, help=help, border=True, height="stretch",
-                  delta_color=("inverse" if good_when == "down" else "normal") if delta else "off")
+_DELTA_RE = re.compile(r"^\s*([+\-\u2212]?)(\$?[\d.,]+\s?(?:%|cr|x|×)?)(.*)$", re.S)
+
+
+def _spark_svg(values):
+    v = np.asarray([x for x in values if x is not None and np.isfinite(x)], dtype=float)
+    if len(v) < 2:
+        return ""
+    lo, hi = float(v.min()), float(v.max())
+    span = hi - lo or 1.0
+    xs = np.linspace(0, 100, len(v))
+    ys = 26 - (v - lo) / span * 23
+    pts = " ".join(f"{x:.2f},{y:.2f}" for x, y in zip(xs, ys))
+    area = f"0,28 {pts} 100,28"
+    return (f"<svg viewBox='0 0 100 28' preserveAspectRatio='none' aria-hidden='true'>"
+            f"<polygon points='{area}' fill='#eef2f7'/>"
+            f"<polyline points='{pts}' fill='none' stroke='{SERIES[0]}' stroke-width='1.5' "
+            f"vector-effect='non-scaling-stroke' stroke-linejoin='round' stroke-linecap='round'/></svg>")
+
+
+def _delta_html(delta, good_when, tone=None):
+    d = str(delta)
+    m = _DELTA_RE.match(d)
+    if not m:
+        return f"<span class='{tone or 'flat'}'>{html.escape(d)}</span>"
+    sign, number, rest = m.groups()
+    down = sign in ("-", "\u2212")
+    if tone:
+        pass
+    elif good_when == "neutral" or not sign:  # an unsigned figure is context, not a change
+        tone = "flat"
+    else:
+        rising_is_good = good_when == "up"
+        tone = "good" if (down != rising_is_good) else "bad"
+    arrow = ("▼ " if down else "▲ ") if sign else ""
+    return f"<b class='{tone}'>{arrow}{html.escape(number)}</b>{html.escape(rest)}"
+
+
+def kpi(label, value, delta=None, help=None, spark=None, good_when="down", alt=None, tone=None):
+    """A KPI tile in plain HTML: label, value, optional second unit, delta and a sparkline.
+    No chart engine per tile, so a row of tiles paints at once."""
+    tip = f"<span class='ci-kpi-help' title='{html.escape(str(help), quote=True)}'>?</span>" if help else ""
+    parts = [f"<div class='ci-kpi'><div class='ci-kpi-label'><span>{html.escape(str(label))}</span>{tip}</div>",
+             f"<div class='ci-kpi-value' title='{html.escape(str(value), quote=True)}'>{html.escape(str(value))}</div>"]
+    if alt:
+        parts.append(f"<div class='ci-kpi-alt'>{html.escape(str(alt))}</div>")
+    if delta:
+        parts.append(f"<div class='ci-kpi-delta'>{_delta_html(delta, good_when, tone)}</div>")
     if spark is not None and len(spark) > 1:
-        kwargs.update(chart_data=list(np.round(np.asarray(spark, dtype=float), 4)), chart_type="area")
-    try:
-        st.metric(label, value, **kwargs)
-    except TypeError:  # older Streamlit without sparklines / borders
-        for k in ("chart_data", "chart_type", "border", "height"):
-            kwargs.pop(k, None)
-        st.metric(label, value, **kwargs)
+        parts.append(_spark_svg(list(np.asarray(spark, dtype=float))))
+    parts.append("</div>")
+    md(st, "".join(parts), unsafe_allow_html=True)
+
+
+def alt_money(credits, f=None):
+    """The other unit for a spend figure: dollars when showing credits, credits when showing dollars."""
+    f = f or Filters()
+    v = numv(credits)
+    if not v:
+        return None
+    if f.usd:
+        return f"≈ {_compact(v)} cr"
+    return f"≈ {f.sym}{_compact(v * f.rate)}" if f.rate_known else None
 
 
 def badge(text, fg, bg):
@@ -1439,13 +1910,13 @@ def badge(text, fg, bg):
 
 
 STATUS_BADGES = {  # label -> (text colour, background): status always travels with a word
-    "Spike": ("#a3261f", "#fde9e7"), "New spend": ("#8a5a00", "#fdf3dc"), "New user": ("#1b57b0", "#e5eefb"),
-    "Rising": ("#8a5a00", "#fdf3dc"), "Cost spike": ("#a3261f", "#fde9e7"), "Failing": ("#a3261f", "#fde9e7"),
+    "Spike": ("#a8322b", "#f9ecea"), "New spend": ("#8a5a00", "#fbf3e2"), "New user": ("#2f5a8c", "#ebf1f8"),
+    "Rising": ("#8a5a00", "#fbf3e2"), "Cost spike": ("#a8322b", "#f9ecea"), "Failing": ("#a8322b", "#f9ecea"),
 }
 
 
 def status_badge(label):
-    fg, bg = STATUS_BADGES.get(label, ("#334155", "#eef1f4"))
+    fg, bg = STATUS_BADGES.get(label, ("#3d4752", "#eef0f2"))
     return badge(label, fg, bg)
 
 
@@ -1477,7 +1948,9 @@ def _inline_spec(chart):
         if isinstance(node, dict):
             d = node.get("data")
             if isinstance(d, dict) and d.get("name") in ds:
-                node["data"] = {"values": ds[d["name"]]}
+                # 4 decimals is far below what a chart can show and keeps the page payload small
+                node["data"] = {"values": [{k: (round(v, 4) if isinstance(v, float) else v) for k, v in row.items()}
+                                           for row in ds[d["name"]]]}
             for v in node.values():
                 fill(v)
         elif isinstance(node, list):
@@ -1530,7 +2003,8 @@ def table(df, column_config=None, height="auto", key=None, select=False, column_
     if obj:  # empty text cells read as a dash, never "None"
         df = df.assign(**{c: df[c].where(df[c].notna() & df[c].astype(str).ne(""), "—") for c in obj})
     if height != "auto":
-        kwargs["height"] = height
+        # never draw a tall empty grid under a short table
+        kwargs["height"] = min(int(height), 38 + 35 * max(len(df), 1) + 2) if isinstance(height, (int, float)) else height
     if select:
         kwargs.update(on_select="rerun", selection_mode="single-row", key=key)
     try:
@@ -1541,7 +2015,7 @@ def table(df, column_config=None, height="auto", key=None, select=False, column_
 
 def money_cfg(f, label=None, digits=2):
     """Number column formatted like every other amount in the app."""
-    return st.column_config.NumberColumn(label, format=(f"$%.{digits}f" if f.usd else f"%.{digits}f cr"))
+    return st.column_config.NumberColumn(label, format=(f"{f.sym}%.{digits}f" if f.usd else f"%.{digits}f cr"))
 
 
 def share_cfg(label="Share"):
@@ -1901,7 +2375,10 @@ def build_recommendations():
                     f"{r.get('PCT_QUEUED', 0):.0f}% of queries waited in queue"
                     + (f" and {r.get('REMOTE_SPILL_TB', 0):.2f} TB spilled to remote storage" if r.get("REMOTE_SPILL_TB", 0) else "") + ".",
                     f"ALTER WAREHOUSE {sql_ident(w)} SET MIN_CLUSTER_COUNT = 1 MAX_CLUSTER_COUNT = 3 SCALING_POLICY = 'STANDARD';",
-                    effort="Low", note="Multi-cluster needs Enterprise edition. Extra clusters only bill while queries queue.", page="Warehouses")
+                    effort="Low", page="Warehouses",
+                    note=("This account is Standard edition: multi-cluster warehouses need Enterprise. Consider a larger size "
+                          "or moving heavy jobs to their own warehouse instead." if account_profile().get("edition") == "Standard"
+                          else "Extra clusters only bill while queries queue."))
             elif "UPSIZE" in rec and "SPILL" in rec:
                 add("Performance", "Warehouses", f"Upsize {w} to stop remote spilling", w, 0,
                     f"{r.get('REMOTE_SPILL_TB', 0):.2f} TB spilled to remote storage in 14 days.",
@@ -1922,7 +2399,7 @@ def build_recommendations():
     if not unused.empty:
         for _, r in unused.sort_values("TOTAL_GB", ascending=False).iterrows():
             gb = numv(r.get("TOTAL_GB"))
-            usd = gb / 1024 * STORAGE_USD_PER_TB
+            usd = gb / 1024 * storage_price_tb()
             if gb < 10:
                 continue
             obj = str(r["OBJECT_NAME"])
@@ -1930,7 +2407,7 @@ def build_recommendations():
                 f"{gb:,.0f} GB with no reads in 90 days (last read {int(numv(r.get('DAYS_SINCE_ACCESS')))} days ago). "
                 f"{numv(r.get('FAILSAFE_GB')):,.0f} GB of it is fail-safe, which you pay for but cannot query.",
                 f"-- Confirm with the owner first; UNDROP works during time travel\nALTER TABLE {obj} SET DATA_RETENTION_TIME_IN_DAYS = 1;\nDROP TABLE {obj};",
-                confidence="Medium", note=f"Storage estimate uses ${STORAGE_USD_PER_TB:.0f} per TB-month. Fail-safe bytes leave after 7 days.",
+                confidence="Medium", note=f"Storage estimate uses {f.sym}{storage_price_tb():.0f} per TB-month. Fail-safe bytes leave after 7 days.",
                 page="Platform")
     dups = load("VW_DUPLICATE_QUERIES")
     if not dups.empty:
@@ -2081,24 +2558,26 @@ def page_overview():
     with c1:
         kpi(f"Spend · {f.label}", money(total, f), delta_text(total, ptotal, f),
             help=f"Metered credits {f.range_text}, all services. Before the cloud-services rebate.",
-            spark=scale(cur.groupby("USAGE_DATE")["TOTAL_CREDITS"].sum().values, f))
+            spark=scale(cur.groupby("USAGE_DATE")["TOTAL_CREDITS"].sum().values, f), alt=alt_money(total, f))
     with c2:
         kpi("Daily run-rate", f"{money(pace, f)}/day" if pace is not None else "—",
             f"{pct_change(pace, pace_prev):+.1f}% vs prior 7 days" if pace and pace_prev else None,
             help="Average of the last 7 complete days. Today is excluded because it is still being metered.",
-            spark=scale(complete.tail(30).values, f))
+            spark=scale(complete.tail(30).values, f), alt=alt_money(pace, f) and alt_money(pace, f) + "/day")
     with c3:
         if forecast is None:
             kpi("Month-end forecast", "—", help="Needs at least 5 complete days of recent data.")
         elif budget:
             kpi("Month-end forecast", money(forecast, f), f"{forecast / budget * 100:.0f}% of {money(budget, f)} budget",
+                tone="bad" if forecast > budget else "good", alt=alt_money(forecast, f),
                 help="Spend so far this month plus the 7-day run-rate for the remaining days. A pace scenario, not a promise.")
         else:
-            kpi("Month-end forecast", money(forecast, f),
+            kpi("Month-end forecast", money(forecast, f), alt=alt_money(forecast, f),
                 help="Spend so far this month plus the 7-day run-rate for the remaining days. Set a budget on Budget & forecast.")
     with c4:
         n_sav = int(recs["kind"].eq("Savings").sum()) if not recs.empty else 0
         kpi("Savings found", f"{money(savings, f)}/mo", f"{n_sav} actions ready" if n_sav else None, good_when="up",
+            tone="good" if n_sav else None, alt=alt_money(savings, f) and alt_money(savings, f) + "/mo",
             help="Sum of estimated monthly savings on the Savings page. Estimates, not guarantees.")
 
     anomalies = load("VW_COST_ANOMALIES", f.start, f.end)
@@ -2145,8 +2624,13 @@ def page_overview():
                 a, b = st.columns([5, 1.2], vertical_alignment="top")
                 md(a, f"{kind_badge(r['kind'])}<span class='ci-rec-title'>{r['title']}</span>"
                            f"<div class='ci-rec-why'>{r['why']}</div>", unsafe_allow_html=True)
+                alt = alt_money(r["impact"], f) if r["impact"] > 0 else None
                 md(b, f"<div class='ci-impact'>{money(r['impact'], f) + '/mo' if r['impact'] > 0 else '—'}"
-                           f"<small>{r['confidence']} confidence</small></div>", unsafe_allow_html=True)
+                           f"<small>{(alt + ' · ') if alt else ''}{r['confidence']} confidence</small></div>", unsafe_allow_html=True)
+                with a.popover("SQL fix", icon=":material/content_copy:"):
+                    st.code(r["fix"], language="sql")
+                    if r["note"]:
+                        st.caption(r["note"])
             link("Savings", f"See all {len(recs)} recommendations")
 
 
@@ -2209,7 +2693,7 @@ def explorer_body():
     plot = plot.groupby(["BUCKET", "SERIES"], as_index=False)[val].sum()
     plot["VALUE"] = scale(plot[val], f)
     order = [k for k in keep if k in set(plot["SERIES"])] + (["Other"] if "Other" in set(plot["SERIES"]) else [])
-    colors = dict(CATEGORY_COLORS) if dim == "Category" else {}
+    colors = dict(CATEGORY_COLORS) if dim == "Category" else dict(SERVICE_COLORS) if dim == "Service" else {}
     colors["Other"] = OTHER
     total, ptotal = num(cur, val), num(prev, val)
     with card():
@@ -2283,10 +2767,11 @@ def page_savings():
     sav = live[live["kind"].eq("Savings")]
     c1, c2, c3, c4 = st.columns(4)
     with c1:
-        kpi("Potential savings", f"{money(sav['impact'].sum(), f)}/mo",
+        kpi("Potential savings", f"{money(sav['impact'].sum(), f)}/mo", alt=alt_money(sav['impact'].sum(), f),
             help="Sum of estimated monthly savings across open Savings items, based on the last 30 days.")
     with c2:
-        kpi("Yearly equivalent", money(sav["impact"].sum() * 12, f), help="Monthly estimate × 12.")
+        kpi("Yearly equivalent", money(sav["impact"].sum() * 12, f), help="Monthly estimate × 12.",
+            alt=alt_money(sav["impact"].sum() * 12, f))
     with c3:
         quick = sav[sav["effort"].eq("Low")]
         kpi("Quick wins", f"{len(quick)}", f"{money(quick['impact'].sum(), f)}/mo" if len(quick) else None, good_when="up",
@@ -2294,6 +2779,15 @@ def page_savings():
     with c4:
         kpi("Risks to fix", f"{int(live['kind'].isin(['Risk', 'Reliability']).sum())}",
             help="Guardrails, access and failing pipelines. These protect spend rather than cut it.")
+    if not live.empty:
+        script = ["-- Cost Intelligence: suggested fixes, generated " + f"{today_utc():%Y-%m-%d}",
+                  "-- Review every statement before running it. This app never runs them.", ""]
+        for _, r in live.iterrows():
+            script += [f"-- [{r['kind']}] {r['title']}" + (f"  (~{money(r['impact'], f)}/mo)" if r["impact"] > 0 else ""),
+                       f"-- {r['why']}", str(r["fix"]).rstrip(), ""]
+        st.download_button("Download all fixes as one SQL script", "\n".join(script), file_name="cost_fixes.sql",
+                           mime="text/plain", icon=":material/download:",
+                           help="Every open recommendation's statement, with its reason as a comment.")
     a, b = st.columns([4, 1.4], vertical_alignment="bottom")
     with a:
         kinds = st.pills("Show", ["Savings", "Performance", "Risk", "Reliability"], selection_mode="multi",
@@ -2385,9 +2879,10 @@ def page_warehouses():
     c1, c2, c3, c4 = st.columns(4)
     with c1:
         kpi("Warehouse spend", money(spend.sum(), f), delta_text(spend.sum(), pspend.sum(), f),
-            spark=scale(cur.groupby("USAGE_DATE")["CREDITS_USED"].sum().values, f), help="Compute plus cloud services, all warehouses.")
+            spark=scale(cur.groupby("USAGE_DATE")["CREDITS_USED"].sum().values, f), help="Compute plus cloud services, all warehouses.", alt=alt_money(spend.sum(), f))
     with c2:
         kpi("Idle compute", money(idle_total, f), f"{idle_total / comp_total * 100:.0f}% of compute" if comp_total else None,
+            tone="bad" if comp_total and idle_total / comp_total > .2 else None, alt=alt_money(idle_total, f),
             help="Compute billed while no query was attributed: auto-suspend gaps and warm-up time.")
     with c3:
         kpi("Efficiency (spend-weighted)", f"{eff_w:.0f}/100" if eff_w is not None else "—", good_when="up",
@@ -2697,8 +3192,9 @@ def page_platform():
         kpi("Stored now", f"{now_gb / 1024:,.2f} TB" if now_gb else "—",
             f"{pct_change(now_gb, then_gb):+.1f}% in period" if then_gb else None,
             spark=cur.groupby("USAGE_DATE")["TOTAL_GB"].sum().values / 1024 if not cur.empty else None,
-            help=f"Latest daily snapshot. Estimated bill ${now_gb / 1024 * STORAGE_USD_PER_TB:,.0f}/month at "
-                 f"${STORAGE_USD_PER_TB:.0f} per TB-month on demand; {fs_gb / max(now_gb, 1e-9) * 100:.0f}% is fail-safe.")
+            help=f"Latest daily snapshot. Estimated bill {f.sym}{now_gb / 1024 * storage_price_tb():,.0f}/month at "
+                 f"{f.sym}{storage_price_tb():.0f} per TB-month; {fs_gb / max(now_gb, 1e-9) * 100:.0f}% is fail-safe.",
+            alt=f"≈ {f.sym}{_compact(now_gb / 1024 * storage_price_tb())}/month")
     with c2:
         kpi("Serverless spend", money(sv["CREDITS"].sum(), f) if not sv.empty else "—",
             spark=scale(sv.groupby("USAGE_DATE")["CREDITS"].sum().sort_index().values, f) if not sv.empty else None,
@@ -3054,7 +3550,7 @@ def page_ai():
     c1, c2, c3, c5 = st.columns(4)
     with c1:
         sp = spend.groupby("USAGE_DATE")["AI_CREDITS"].sum().sort_index().values if not spend.empty else []
-        kpi("AI spend", money(total, f), delta_text(total, ptotal, f), spark=scale(np.asarray(sp), f),
+        kpi("AI spend", money(total, f), delta_text(total, ptotal, f), spark=scale(np.asarray(sp), f), alt=alt_money(total, f),
             help="AI service credits plus the warehouse credits spent running AI work (AI SQL queries and agents' SQL tools). "
                  "Double counting between Snowflake's views is removed.")
     with c2:
@@ -3062,7 +3558,7 @@ def page_ai():
             r = fc[fc["AI_PRODUCT"].eq("ALL AI")].iloc[0]
             chg = pct_change(r["PROJECTED_MONTH_CREDITS"], r["LAST_MONTH_CREDITS"])
             kpi("Month-end forecast", money(r["PROJECTED_MONTH_CREDITS"], f),
-                f"{chg:+.0f}% vs last month" if chg is not None else None,
+                f"{chg:+.0f}% vs last month" if chg is not None else None, alt=alt_money(r["PROJECTED_MONTH_CREDITS"], f),
                 help="Month to date plus the last 7 full days' average for the rest of the month.")
         else:
             kpi("Month-end forecast", "—", help="VW_AI_MTD_FORECAST returned nothing.")
@@ -3549,10 +4045,10 @@ def page_budget():
     c1, c2, c3, c4 = st.columns(4)
     with c1:
         kpi("Month to date", money(mtd, f), f"{pct_change(mtd, same_days_last):+.1f}% vs same days last month" if same_days_last else None,
-            spark=scale(this_month.values, f), help="Complete days only. Today is still being metered.")
+            spark=scale(this_month.values, f), help="Complete days only. Today is still being metered.", alt=alt_money(mtd, f))
     with c2:
-        kpi("Forecast for month end", money(forecast, f) if forecast is not None else "—",
-            f"{money(forecast - spread, f)} – {money(forecast + spread, f)}" if forecast is not None and spread else None,
+        kpi("Forecast for month end", money(forecast, f) if forecast is not None else "—", alt=alt_money(forecast, f) if forecast else None,
+            delta=f"{money(forecast - spread, f)} – {money(forecast + spread, f)}" if forecast is not None and spread else None,
             help="Spend so far plus the last 7 days' average for each remaining day. The range is an 80% band "
                  "assuming daily spend varies like the last 14 days.")
     with c3:
@@ -3603,6 +4099,7 @@ def page_budget():
         show(chart_lines(data, "DAY", "VALUE", "Series", "Day", colors={"This month": SERIES[0], lm_name: INK3, "Forecast": SERIES[0]},
                          order=["This month", lm_name, "Forecast"], height=300, y_title=f"Cumulative {unit_title(f).lower()}",
                          value_fmt=",.1f", dashed=("Forecast",), before=before, after=after))
+    capacity_card(f)
     a, b = st.columns(2, gap="medium")
     with a:
         with card("Cost spikes", f"Warehouse days more than 2 standard deviations from their 14-day baseline · {f.range_text}"):
@@ -3722,25 +4219,65 @@ def page_access():
 # -----------------------------------------------------------------------------
 # Data health
 # -----------------------------------------------------------------------------
-def detect_rate():
-    if is_demo():
-        return None, "Sample data has no rate sheet."
-    conn = _connect()
-    for sql, label in (
-        ("SELECT MEDIAN(EFFECTIVE_RATE) AS R FROM SNOWFLAKE.ORGANIZATION_USAGE.RATE_SHEET_DAILY "
-         "WHERE DATE >= DATEADD(day, -30, CURRENT_DATE()) AND ACCOUNT_LOCATOR = CURRENT_ACCOUNT() "
-         "AND EFFECTIVE_RATE > 0 AND LOWER(RATING_TYPE) = 'compute'", "rate sheet"),
-        ("SELECT SUM(USAGE_IN_CURRENCY) / NULLIF(SUM(USAGE), 0) AS R FROM SNOWFLAKE.ORGANIZATION_USAGE.USAGE_IN_CURRENCY_DAILY "
-         "WHERE ACCOUNT_LOCATOR = CURRENT_ACCOUNT() AND USAGE_DATE >= DATEADD(day, -30, CURRENT_DATE()) AND USAGE > 0", "billed usage"),
-    ):
-        try:
-            v = conn.query(sql, ttl=3600)
-            r = float(v.iloc[0, 0]) if v is not None and not v.empty and pd.notna(v.iloc[0, 0]) else None
-            if r and r > 0:
-                return r, f"From {label}, last 30 days."
-        except Exception:
-            continue
-    return None, "No ORGANIZATION_USAGE access. Enter your contract price instead."
+def account_card(f):
+    """Account type, contract and pricing in one place, with where each fact came from."""
+    p = account_profile()
+    rows = [("Account", p.get("account") or "—"), ("Organization", p.get("org") or "—"),
+            ("Region", str(p.get("region") or "—").split(".")[-1]),
+            ("Edition", f"{p.get('edition') or 'Unknown'}" + (f" ({p['edition_from']})" if p.get("edition_from") else "")),
+            ("Contract", f"{p.get('contract') or 'Unknown'}" + (f" · {p['contract_note']}" if p.get("contract_note") else "")),
+            ("Price per credit", f"{f.sym}{f.rate:,.2f} ({f.rate_from})")]
+    if p.get("billed_rate") and p.get("rate_from") != "billed usage":
+        rows.append(("Billed per credit, 30 days", f"{f.sym}{p['billed_rate']:,.2f}"))
+    if p.get("list_rate"):
+        rows.append(("List price for this edition", f"${p['list_rate']:,.2f} (AWS US East, on demand)"))
+    if p.get("storage_rate_tb"):
+        rows.append(("Storage", f"{f.sym}{p['storage_rate_tb']:,.2f} per TB-month"))
+    if p.get("currency"):
+        rows.append(("Currency", p["currency"]))
+    md(st, "<div class='ci-kv'>" + "".join(f"<span>{html.escape(k)}</span><b>{html.escape(str(v))}</b>" for k, v in rows)
+       + "</div>", unsafe_allow_html=True)
+    if p.get("rate_note"):
+        st.caption(p["rate_note"])
+    sr = p.get("service_rates") or {}
+    if len(set(round(v, 2) for v in sr.values())) > 1:
+        st.caption("Rates differ by service: " + ", ".join(f"{k.lower().replace('_', ' ')} {f.sym}{v:,.2f}"
+                                                            for k, v in sorted(sr.items(), key=lambda kv: -kv[1])[:6]))
+
+
+def capacity_card(f):
+    """Pre-purchased capacity: what is left, how fast it burns, and whether it lasts to the contract end."""
+    p = account_profile()
+    left, burn, end = numv(p.get("capacity_left")) + numv(p.get("rollover_left")), numv(p.get("daily_burn")), p.get("contract_end")
+    if p.get("contract") == "Trial" and numv(p.get("free_left")) > 0:
+        with card("Free trial balance", "Free usage credits left on this trial"):
+            days = p.get("trial_days_left")
+            kpi("Free usage left", f"{f.sym}{numv(p['free_left']):,.0f}",
+                f"{days} days left in the trial" if days is not None else None, good_when="up",
+                help="From ORGANIZATION_USAGE.REMAINING_BALANCE_DAILY. A trial ends after 30 days or when this reaches zero.")
+        return
+    if p.get("contract") != "Capacity" or left <= 0:
+        return
+    with card("Capacity runway", "Pre-purchased balance left and how long it lasts at the last 30 days' pace"):
+        a, b, c = st.columns(3)
+        with a:
+            kpi("Capacity left", f"{f.sym}{_compact(left)}", help="Capacity plus rollover balance, organization-wide.")
+        with b:
+            kpi("Burn per day", f"{f.sym}{_compact(burn)}" if burn else "—", help="Average of the last 30 days, all accounts.")
+        with c:
+            if burn > 0:
+                runs_out = today_utc() + timedelta(days=int(left / burn))
+                if end:
+                    gap = (runs_out - end).days
+                    note = (f"{abs(gap)} days before the contract ends" if gap < 0 else
+                            f"{gap} days after the contract ends")
+                    kpi("Runs out", f"{runs_out:%d %b %Y}", ("-" if gap < 0 else "+") + note, good_when="up",
+                        help=f"Contract ends {end:%d %b %Y}. Running out early means overage at on-demand prices; "
+                             f"running long means unused capacity (check your rollover terms).")
+                else:
+                    kpi("Runs out", f"{runs_out:%d %b %Y}")
+            else:
+                kpi("Runs out", "—")
 
 
 def page_health():
@@ -3780,16 +4317,17 @@ def page_health():
             table(loads[["Source", "Status", "Freshness", "Rows", "Latest data", "Query seconds", "Served from", "Error"]],
                   {"Rows": st.column_config.NumberColumn(format="%d"), "Query seconds": st.column_config.NumberColumn(format="%.2f")}, height=420)
     with b:
-        with card("Pricing", "Used only when you show spend in USD"):
-            if st.button("Detect contract price", icon=":material/price_check:", use_container_width=True):
-                r, msg = detect_rate()
-                if r:
-                    st.session_state["f_rate"] = round(r, 4)
-                    st.success(f"${r:.2f} per credit. {msg}")
-                else:
-                    st.info(msg)
-            st.caption("List prices per credit, AWS US on demand: Standard 2 USD, Enterprise 3 USD, Business Critical 4 USD. "
-                       "Other regions cost more. Set your rate under Options next to the period selector.")
+        with card("Account & pricing", "Detected automatically; used whenever spend is shown in money"):
+            account_card(Filters())
+            checks = account_profile().get("checks") or []
+            if checks:
+                with st.expander("Where this comes from"):
+                    table(pd.DataFrame(checks, columns=["Source", "Readable", "Note"]),
+                          {"Readable": st.column_config.CheckboxColumn()})
+                    st.caption("Exact rates need ORGANIZATION_USAGE. In an ORGADMIN-enabled or organization account, "
+                               "grant the app owner's role the database roles SNOWFLAKE.ORGANIZATION_BILLING_VIEWER "
+                               "(rates, billed usage, balance, contract) and SNOWFLAKE.ORGANIZATION_ACCOUNTS_VIEWER (edition). "
+                               "Without them the app infers the edition and uses its list price.")
         with card("Known limits"):
             md(st, 
                 "- ACCOUNT_USAGE lags 45 minutes to 3 hours, so today is always partial and excluded from run-rates.\n"
@@ -3850,14 +4388,35 @@ def _keep_choice(key, fallback):
     st.session_state[f"_last_{key}"] = st.session_state[key]
 
 
+def account_chips(f=None):
+    """One quiet line saying what kind of account this is and what a credit costs."""
+    f = f or Filters()
+    p = account_profile()
+    bits = []
+    if p.get("edition"):
+        bits.append(f"<span class='ci-chip'><b>{html.escape(p['edition'])}</b> edition</span>")
+    if p.get("contract") and p["contract"] != "Unknown":
+        extra = ""
+        if p["contract"] == "Trial" and p.get("trial_days_left") is not None:
+            extra = f" · {p['trial_days_left']} days left"
+        bits.append(f"<span class='ci-chip'><b>{html.escape(p['contract'])}</b>{extra}</span>")
+    src = {"contract rate sheet": "contract rate", "billed usage": "billed rate", "list price": "list price",
+           "set by you": "set by you"}.get(f.rate_from, f.rate_from)
+    bits.append(f"<span class='ci-chip'><b>{f.sym}{f.rate:,.2f}</b> per credit · {html.escape(str(src))}</span>")
+    if p.get("region"):
+        bits.append(f"<span class='ci-chip'>{html.escape(str(p['region']).split('.')[-1])}</span>")
+    return "".join(bits)
+
+
 def top_bar(title):
     subtitle, uses_range = PAGE_META.get(title, ("", True))
     _sync_url()
     st.session_state.setdefault("f_period", DEFAULT_PERIOD)
     st.session_state.setdefault("f_compare", True)
     st.session_state.setdefault("f_unit", "Credits")
-    st.session_state.setdefault("f_rate", 3.0)
+    st.session_state.setdefault("f_rate_mode", "Auto")
     md(st, f"<div class='ci-title'>{title}</div><div class='ci-sub'>{subtitle}</div>", unsafe_allow_html=True)
+    f0 = Filters()
     c1, c2, c3 = st.columns([5.2, 1.25, 1.05], vertical_alignment="center")
     with c1:
         if uses_range:
@@ -3866,26 +4425,34 @@ def top_bar(title):
                                  help="Applies to every page. Comparisons use the previous period of the same length.")
     with c2:
         st.segmented_control("Unit", ["Credits", "USD"], key="f_unit", label_visibility="collapsed",
+                             format_func=lambda u: f0.currency if u == "USD" else u,
                              on_change=_keep_choice, args=("f_unit", "Credits"))
     with c3:
         with st.popover("Options", icon=":material/tune:", help="Comparison, custom dates and credit price", use_container_width=True):
             st.toggle("Compare with previous period", key="f_compare")
-            st.number_input("USD per credit", min_value=0.5, max_value=20.0, step=0.1, key="f_rate",
-                            help="Your contract price. Data health can detect it from the rate sheet.")
             st.session_state.setdefault("f_custom", (today_utc() - timedelta(days=13), today_utc()))
             st.date_input("Custom period", key="f_custom", max_value=today_utc(),
                           on_change=lambda: st.session_state.update(f_period="Custom"),
                           help="Picking dates switches the period to Custom.")
+            st.segmented_control("Credit price", ["Auto", "Manual"], key="f_rate_mode",
+                                 on_change=_keep_choice, args=("f_rate_mode", "Auto"),
+                                 help="Auto reads your contract rate from Snowflake. Manual lets you type one.")
+            if st.session_state.get("f_rate_mode") == "Manual":
+                st.session_state.setdefault("f_rate", round(auto_rate()[0], 2))
+                st.number_input(f"{f0.currency} per credit", min_value=0.1, max_value=50.0, step=0.05, key="f_rate")
+            else:
+                r, src = auto_rate()
+                st.caption(f"Using {f0.sym}{r:,.2f} per credit from the {src}. Details on Data health.")
     f = Filters()
+    bits = []
     if uses_range:
-        bits = [f.range_text]
+        bits.append(f.range_text)
         if f.compare:
             bits.append(f"compared with {f.prev_text}")
-        if f.usd:
-            bits.append(f"USD at ${f.rate:.2f}/credit")
-        st.caption(" · ".join(bits))
-    elif f.usd:
-        st.caption(f"USD at ${f.rate:.2f}/credit")
+    line = " · ".join(bits)
+    md(st, f"<div style='display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;margin-top:2px'>"
+           f"<span class='ci-note'>{html.escape(line)}</span><span>{account_chips(f)}</span></div>",
+       unsafe_allow_html=True)
     _write_url()
     st.divider()
 
@@ -3894,10 +4461,12 @@ def sidebar_status():
     with st.sidebar:
         st.divider()
         if is_demo():
-            st.info("Sample data — connect Snowflake to see your account.", icon=":material/science:")
+            md(st, "<div class='ci-side-note'><span class='ci-dot' style='background:#d59a1c'></span><b>Sample data</b>"
+                   "<br>Connect Snowflake to see your account.</div>", unsafe_allow_html=True)
         else:
             user, role = session_context()
-            st.caption(f":green[●] Connected as **{role}**")
+            md(st, f"<div class='ci-side-note'><span class='ci-dot' style='background:#2f8a52'></span>Connected as "
+                   f"<b>{html.escape(role)}</b></div>", unsafe_allow_html=True)
         svc = load("VW_COST_BY_SERVICE", today_utc() - timedelta(days=6), today_utc())
         if not svc.empty:
             latest = pd.to_datetime(svc["USAGE_DATE"]).max()
@@ -3927,10 +4496,22 @@ def main():
         for p in group:
             PAGES[p.title] = p
     page = st.navigation(nav)
+    t0 = time.perf_counter()
     st.session_state["_ui_seq"] = 0
+    st.session_state["_page"] = page.title
+    st.session_state["_run_memo"] = {}
+    st.session_state["_full_run"] = True
+    n_pref = prefetch_page(page.title)
+    t_pref = time.perf_counter() - t0
     top_bar(page.title)
     sidebar_status()
-    page.run()
+    try:
+        page.run()
+    finally:
+        st.session_state["_full_run"] = False
+        if os.environ.get("CI_PROFILE"):
+            print(f"PROFILE page={page.title!r} total={time.perf_counter() - t0:.3f}s prefetch={n_pref} "
+                  f"prefetch_s={t_pref:.3f}", flush=True)
 
 
 main()
