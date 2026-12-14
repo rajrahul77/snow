@@ -22,13 +22,13 @@ Redesign of `streamlitcode` (v1) for Streamlit in Snowflake, container runtime.
 
 ## Accuracy: matching Snowflake's bill
 
-Spend is shown as **billed credits** (after the daily cloud-services rebate, from `METERING_DAILY_HISTORY`), cut into **UTC days** (the app sets `TIMEZONE = 'UTC'` on its session), which is how Snowflake invoices. Options → Spend basis → Metered shows credits before the rebate.
+Spend is shown as **billed credits** (after the daily cloud-services rebate, from `METERING_DAILY_HISTORY`), cut into **UTC days** (the app sets `TIMEZONE = 'UTC'` on its session), which is how Snowflake invoices. Period → Spend basis → Metered shows credits before the rebate.
 
 Data health → **Reconcile with Snowflake billing** walks any date range from credits used → rebate → credits billed → × price → + storage and transfer = Snowflake's total, with the gap at each step. **Trust checks** run against Snowflake's own tables: the hourly and daily meters agree, pages show billed credits, money matches `USAGE_IN_CURRENCY_DAILY`, the price is a real contract price, no missing days, no double-counted rows, nothing negative or in the future, warehouses add up, data is current, days are UTC. Overview shows the result as a badge.
 
 ## Account type and price per credit
 
-The app works out the edition (Standard / Enterprise / Business Critical / VPS), the contract type (trial, on demand or capacity), region, currency and the real price of a credit, so USD figures need no manual rate. Sources, most exact first: the contract rate sheet, billed usage of the last 30 days, then the edition's list price. Capacity contracts also get a runway (balance left, burn per day, run-out date vs contract end) on Budget & forecast. Options → Credit price → Manual still lets you type a rate.
+The app works out the edition (Standard / Enterprise / Business Critical / VPS), the contract type (trial, on demand or capacity), region, currency and the real price of a credit, so USD figures need no manual rate. Sources, most exact first: the contract rate sheet, billed usage of the last 30 days, then the edition's list price. Capacity contracts also get a runway (balance left, burn per day, run-out date vs contract end) on Budget & forecast.
 
 ## Speed
 
@@ -41,10 +41,41 @@ With 0.6 s simulated per query: Overview with an empty cache 10.9 s → 4.1 s, p
 
 ## Pages
 
-Overview · Explorer · Savings · Warehouses · Queries · AI / Cortex · Platform · Budget & forecast · Access · Data health.
+Overview · Explorer · Savings · Warehouses · Queries · AI / Cortex · Platform · Budget & forecast · Access · My account · Data health.
 
 AI / Cortex tabs: Spend · Use cases · Teams & people · Models · Agents · Cortex Code · Queries · Alerts · Bill check · Views & setup.
 
 ## Not yet carried over from v1
 
 Dynamic tables and replication costs, billed vs used, hourly concurrency, per-user efficiency scores, the AI peak-day drill-down and lifetime per-user AI tables.
+
+## How spend is turned into money (v2.5.0)
+
+The price of a credit is set from the account type; there is no manual price setting.
+
+| Account type (detected) | Price per credit used |
+|---|---|
+| Capacity contract | Your contract rate from `ORGANIZATION_USAGE.RATE_SHEET_DAILY`, else invoiced amount per credit |
+| On demand | The on-demand rate from the rate sheet or invoices, else the regional list price |
+| Trial (30 days, $400 free usage) | On-demand list price of the trial's edition and region, marked "free usage, not billed" |
+| Extended trial (student / education / event, still on free usage after 30 days) | Same as trial, with 120 days |
+
+Without `ORGANIZATION_USAGE` access the app uses the regional list price for the edition (Enterprise if unknown) and says so.
+Preview other account types on sample data with `DEMO_ACCOUNT_TYPE=trial|extended|ondemand|capacity`.
+
+## My account (v2.6.0)
+
+Reads the account directly from Snowflake, for the selected period:
+
+| Card | Source |
+|---|---|
+| This account: name, locator, organization, region, cloud, version, edition, account type, trial days left, price per credit, role and warehouse the app runs as | Context functions, `ORGANIZATION_USAGE.ACCOUNTS` / `RATE_SHEET_DAILY` |
+| What is in it: databases, active users, warehouses used in 30 days | `ACCOUNT_USAGE.DATABASES`, `USERS`, `WAREHOUSE_METERING_HISTORY` |
+| Remaining balance (free trial usage, capacity, rollover, on-demand owed) | `ORGANIZATION_USAGE.REMAINING_BALANCE_DAILY` |
+| Credits used, cloud services adjustment and credits billed, per service | `ACCOUNT_USAGE.METERING_DAILY_HISTORY` |
+| Spend in money as Snowflake rated it, per service and balance source | `ORGANIZATION_USAGE.USAGE_IN_CURRENCY_DAILY` |
+| Storage now (tables, stages, fail-safe, hybrid) | `ACCOUNT_USAGE.STORAGE_USAGE` |
+| Warehouses and their settings | `SHOW WAREHOUSES` |
+
+A card the app's role cannot read shows the exact `GRANT` to run. When the app cannot connect, it says why
+(on this page and in the sidebar) and retries every minute instead of staying on sample data.

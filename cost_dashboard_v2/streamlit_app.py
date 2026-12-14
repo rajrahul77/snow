@@ -26,7 +26,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.7.0"
 SCHEMA = "ECOMMERCE_DEV.COST_ANALYTICS"
 CACHE_TTL = 1800           # seconds; shared by every viewer. ACCOUNT_USAGE itself lags 45 min - 3 h,
                            # so re-reading more often only re-downloads the same numbers.
@@ -321,16 +321,44 @@ TEXT_COLUMNS = {"STATE", "STATUS", "SURFACE", "RECOMMENDATION", "COST_CENTER", "
 # -----------------------------------------------------------------------------
 # Connection
 # -----------------------------------------------------------------------------
+CONNECT_RETRY_S = 60       # after a failed connection, try again this often instead of staying on sample data
+
+
 @st.cache_resource(show_spinner=False)
+def _open_connection():
+    """A live connection. Raises on failure, so a failure is never cached."""
+    conn = st.connection("snowflake")
+    conn.query("SELECT 1 AS OK", ttl=0)
+    _set_statement_timeout(conn)
+    return conn
+
+
+@st.cache_resource(show_spinner=False)
+def _connect_state():
+    """Shared: when the last connection attempt failed and why."""
+    return {}
+
+
 def _connect():
-    """Returns a live connection, or None to run on sample data."""
-    try:
-        conn = st.connection("snowflake")
-        conn.query("SELECT 1 AS OK", ttl=0)
-        _set_statement_timeout(conn)
-        return conn
-    except Exception:
+    """Returns a live connection, or None to run on sample data (the reason is kept for connection_error())."""
+    state = _connect_state()
+    if os.environ.get("CI_FORCE_DEMO"):
+        state.update(error="Sample data forced for testing (CI_FORCE_DEMO).", at=time.time())
         return None
+    if state.get("error") and time.time() - state.get("at", 0) < CONNECT_RETRY_S:
+        return None
+    try:
+        conn = _open_connection()
+        state.clear()
+        return conn
+    except Exception as exc:
+        state.update(error=f"{type(exc).__name__}: {str(exc).splitlines()[0][:300] if str(exc) else ''}", at=time.time())
+        return None
+
+
+def connection_error():
+    """Why the app is on sample data, or None when it is connected."""
+    return _connect_state().get("error")
 
 
 def _set_statement_timeout(conn):
@@ -729,11 +757,7 @@ class Filters:
         # Spend basis. Billed = after the daily cloud-services rebate, what the invoice charges (default).
         # Metered = credits used before the rebate, what each resource consumed.
         self.basis = ss.get("f_basis", "Billed") or "Billed"
-        self.rate_mode = ss.get("f_rate_mode", "Auto") or "Auto"
-        if self.rate_mode == "Manual":
-            self.rate, self.rate_from = float(ss.get("f_rate", 3.0) or 3.0), "set by you"
-        else:
-            self.rate, self.rate_from = auto_rate()
+        self.rate, self.rate_from = auto_rate()
         self.rate_known = True
         self.currency = account_profile().get("currency") or "USD"
         self.sym = CURRENCY_SYMBOLS.get(self.currency, self.currency + " ")
@@ -828,6 +852,18 @@ def sql_ident(name):
 #   5. No organization access: edition inferred from account settings, list price for that edition.
 PROFILE_TTL = 6 * 3600
 LIST_PRICE = {"Standard": 2.0, "Enterprise": 3.0, "Business Critical": 4.0, "Virtual Private Snowflake": 6.0}
+# On-demand USD per credit by region (Snowflake pricing guide). Regions not listed fall back to AWS US East
+# and are labelled as such; the contract rate sheet, when readable, always wins over this table.
+_US = {"Standard": 2.0, "Enterprise": 3.0, "Business Critical": 4.0}
+_EU = {"Standard": 2.6, "Enterprise": 3.9, "Business Critical": 5.2}
+REGION_LIST_PRICE = {
+    "AWS_US_EAST_1": _US, "AWS_US_EAST_2": _US, "AWS_US_WEST_2": _US,
+    "AZURE_EASTUS2": _US, "AZURE_WESTUS2": _US, "GCP_US_CENTRAL1": _US,
+    "AWS_EU_CENTRAL_1": _EU, "AWS_EU_WEST_1": _EU, "AWS_EU_WEST_3": _EU, "AWS_EU_NORTH_1": _EU,
+    "AWS_EU_WEST_2": {"Standard": 2.7, "Enterprise": 4.0, "Business Critical": 5.4},
+}
+TRIAL_DAYS = 30            # standard trial: $400 free usage for 30 days
+EXTENDED_TRIAL_DAYS = 120  # student / education / event trials
 EDITION_NAMES = {"STANDARD": "Standard", "ENTERPRISE": "Enterprise", "BUSINESS_CRITICAL": "Business Critical",
                  "BUSINESS CRITICAL": "Business Critical", "VPS": "Virtual Private Snowflake",
                  "VIRTUAL_PRIVATE_SNOWFLAKE": "Virtual Private Snowflake", "ENTERPRISE_PLUS": "Enterprise"}
@@ -850,9 +886,7 @@ def _demo_profile():
         "source": "Sample data", "account": "DEMO_ACCOUNT", "locator": "XY12345", "org": "DEMO_ORG",
         "region": "AWS_US_EAST_1", "cloud": "AWS", "edition": "Enterprise", "edition_from": "organization accounts",
         "contract": "Capacity", "contract_note": "Pre-purchased capacity, drawn down daily",
-        "currency": "USD", "rate": 2.62, "rate_from": "contract rate sheet",
-        "rate_note": "Effective contract rate for warehouse compute, after discounts.",
-        "billed_rate": 2.61, "list_rate": 3.0, "storage_rate_tb": 23.0,
+        "currency": "USD", "contract_rate": 2.62, "billed_rate": 2.61, "storage_rate_tb": 23.0,
         "service_rates": {"WAREHOUSE_METERING": 2.62, "AI_SERVICES": 2.62, "SERVERLESS_TASK": 2.62,
                           "SNOWPIPE": 2.62, "AUTO_CLUSTERING": 2.62},
         "balance_mix": {"capacity": 0.97, "overage": 0.03},
@@ -865,10 +899,29 @@ def _demo_profile():
     }
 
 
+def _demo_variant(p, kind):
+    """Sample-data account of another type, so each pricing path can be previewed (DEMO_ACCOUNT_TYPE)."""
+    if kind in ("trial", "extended"):
+        age = 12 if kind == "trial" else 75
+        p.update(contract_rate=None, billed_rate=None, balance_mix={"free usage": 1.0}, capacity_left=0.0,
+                 free_left=262.0, contract_end=None, contract_amount=None, account_age_days=age)
+    elif kind == "ondemand":
+        p.update(edition="Standard", region="AWS_EU_CENTRAL_1", contract_rate=None, billed_rate=None,
+                 balance_mix={"overage": 1.0}, capacity_left=0.0, contract_end=None, contract_amount=None)
+    if kind != "capacity":
+        p["contract"], p["contract_note"] = "Unknown", ""
+        _classify_contract(p)
+        if kind == "ondemand" and p["contract"] == "Unknown":
+            p["contract"], p["contract_note"] = "On demand", "Pay as you go, invoiced monthly at on-demand prices"
+    return p
+
+
 @st.cache_data(ttl=PROFILE_TTL, show_spinner=False)
 def _account_profile(role, source):
     if source == "demo":
-        return _demo_profile()
+        p = _demo_variant(_demo_profile(), os.environ.get("DEMO_ACCOUNT_TYPE", "capacity").lower())
+        _price_model(p)
+        return p
     from concurrent.futures import ThreadPoolExecutor
     org = "SNOWFLAKE.ORGANIZATION_USAGE"
     queries = {
@@ -910,7 +963,7 @@ def _account_profile(role, source):
         return df is not None and not df.empty
 
     p = {"source": "Snowflake", "checks": [], "service_rates": {}, "balance_mix": {}, "currency": "USD",
-         "rate": None, "rate_from": None, "rate_note": "", "billed_rate": None, "list_rate": None,
+         "rate": None, "rate_from": None, "rate_note": "", "billed_rate": None, "list_rate": None, "contract_rate": None,
          "storage_rate_tb": None, "edition": None, "edition_from": None, "contract": "Unknown",
          "contract_note": "", "capacity_left": None, "free_left": None, "rollover_left": None,
          "on_demand_owed": None, "contract_end": None, "contract_amount": None, "daily_burn": None,
@@ -938,9 +991,7 @@ def _account_profile(role, source):
         if not comp.empty:
             rates = comp.groupby(comp["SERVICE_TYPE"].astype(str).str.upper())["EFFECTIVE_RATE"].median().astype(float)
             p["service_rates"] = rates.round(4).to_dict()
-            p["rate"] = float(rates.get("WAREHOUSE_METERING", rates.median()))
-            p["rate_from"] = "contract rate sheet"
-            p["rate_note"] = "Effective contract rate for warehouse compute, after discounts."
+            p["contract_rate"] = float(rates.get("WAREHOUSE_METERING", rates.median()))
             p["currency"] = txt(comp["CURRENCY"].iloc[0], "USD")
             p["edition"] = p["edition"] or _edition_name(comp["SERVICE_LEVEL"].iloc[0])
             p["edition_from"] = p["edition_from"] or "rate sheet"
@@ -952,13 +1003,11 @@ def _account_profile(role, source):
     # What was really billed, and from which balance
     if ok("bill"):
         b = res["bill"][0]
-        comp = b[b["RATING_TYPE"].astype(str).str.lower().eq("compute")]
+        comp = b[b["RATING_TYPE"].astype(str).str.lower().eq("compute")
+                 & ~b["BALANCE_SOURCE"].astype(str).str.lower().isin(["free usage", "free_usage"])]
         u, a = float(pd.to_numeric(comp["USAGE"]).sum()), float(pd.to_numeric(comp["AMOUNT"]).sum())
         if u > 0 and a > 0:
             p["billed_rate"] = a / u
-            if not p["rate"]:
-                p["rate"], p["rate_from"] = a / u, "billed usage"
-                p["rate_note"] = "Billed amount per compute credit over the last 30 days."
         amt = b.groupby(b["BALANCE_SOURCE"].astype(str).str.lower())["AMOUNT"].sum().astype(float)
         tot = amt.clip(lower=0).sum()
         if tot > 0:
@@ -986,24 +1035,12 @@ def _account_profile(role, source):
         if days > 0:
             p["daily_burn"] = numv(r.get("AMOUNT")) / days
 
-    # Contract type
-    mix = p["balance_mix"]
-    has_cap = (mix.get("capacity", 0) + mix.get("rollover", 0)) > 0 or numv(p["capacity_left"]) > 0 or p["contract_amount"]
-    if has_cap:
-        p["contract"] = "Capacity"
-        p["contract_note"] = "Pre-purchased capacity, drawn down daily" + (
-            "; some usage is billed as overage" if mix.get("overage", 0) > 0.01 else "")
-    elif mix.get("free usage", 0) > 0.5 or numv(p["free_left"]) > 0:
-        p["contract"] = "Trial"
-        p["contract_note"] = "Running on free usage credits"
-        if created is not None and pd.notna(created):
-            p["trial_days_left"] = max(0, 30 - (pd.Timestamp(today_utc(), tz="UTC") - created).days)
-    elif mix.get("overage", 0) > 0 or p["billed_rate"]:
-        p["contract"] = "On demand"
-        p["contract_note"] = "Pay as you go, invoiced monthly at on-demand prices"
-
-    # No organization access: infer the edition from settings only Enterprise and above allow.
+    # Account type (contract) and edition, then the price of a credit for that type
+    if created is not None and pd.notna(created):
+        p["account_age_days"] = int((pd.Timestamp(today_utc(), tz="UTC") - created).days)
+    _classify_contract(p)
     if not p["edition"] and ok("retention"):
+        # No organization access: infer the edition from a setting only Enterprise and above allow.
         try:
             v = res["retention"][0]
             val = numv(v[v.columns[v.columns.str.contains("VALUE")][0]].iloc[0])
@@ -1011,15 +1048,77 @@ def _account_profile(role, source):
                 p["edition"], p["edition_from"] = "Enterprise", "inferred (time travel over 1 day needs Enterprise or higher)"
         except Exception:
             pass
-    if p["edition"]:
-        p["list_rate"] = LIST_PRICE.get(p["edition"])
-    if not p["rate"]:
-        p["rate"] = p["list_rate"]
-        if p["rate"]:
-            p["rate_from"] = "list price"
-            p["rate_note"] = (f"On-demand list price for {p['edition']} in AWS US East. Your region or contract may differ; "
-                              f"grant ORGANIZATION_USAGE access for the exact rate.")
+    _price_model(p)
     return p
+
+
+def _classify_contract(p):
+    """Capacity, On demand, Trial or Extended trial, from the balances Snowflake draws usage from.
+
+    Trial accounts get $400 of free usage for 30 days (docs: Trial accounts). Student, education and event
+    trials have the same free balance for longer (commonly 120 days); Snowflake exposes no separate flag for
+    them, so an account still on free usage after 30 days is reported as an extended trial."""
+    mix = p["balance_mix"]
+    age = p.get("account_age_days")
+    has_cap = (mix.get("capacity", 0) + mix.get("rollover", 0)) > 0 or numv(p["capacity_left"]) > 0 or p["contract_amount"]
+    on_free = mix.get("free usage", 0) > 0.5 or numv(p["free_left"]) > 0
+    if has_cap:
+        p["contract"] = "Capacity"
+        p["contract_note"] = "Pre-purchased capacity, drawn down daily" + (
+            "; some usage is billed as overage" if mix.get("overage", 0) > 0.01 else "")
+    elif on_free:
+        length = TRIAL_DAYS if age is None or age < TRIAL_DAYS else EXTENDED_TRIAL_DAYS
+        p["contract"] = "Trial" if length == TRIAL_DAYS else "Extended trial"
+        p["contract_note"] = ("Free usage balance ($400 at sign-up); nothing is invoiced" if length == TRIAL_DAYS else
+                              "Student / education / event trial on free usage; nothing is invoiced")
+        if age is not None:
+            p["trial_days_left"] = max(0, length - age)
+    elif mix.get("overage", 0) > 0 or p["billed_rate"]:
+        p["contract"] = "On demand"
+        p["contract_note"] = "Pay as you go, invoiced monthly at on-demand prices"
+
+
+def list_price(edition, region=None):
+    """On-demand price of one credit for an edition in a region (Snowflake pricing guide).
+    Returns (price, exact) where exact is False when the region is not in the table and US East is used."""
+    ed = edition or "Enterprise"
+    code = str(region or "").upper().split(".")[-1]
+    prices = REGION_LIST_PRICE.get(code)
+    if ed == "Virtual Private Snowflake":
+        return LIST_PRICE[ed], False
+    if prices and ed in prices:
+        return prices[ed], True
+    return LIST_PRICE.get(ed, LIST_PRICE["Enterprise"]), False
+
+
+def _price_model(p):
+    """Sets rate, rate_from, rate_note and billed_note: how one credit becomes money for this account type.
+
+    Capacity   contract rate from RATE_SHEET_DAILY (after discounts), else what was invoiced per credit.
+    On demand  the on-demand rate (rate sheet or invoices), else the regional list price.
+    Trial      credits are drawn from the free balance at the edition's on-demand list price, so spend is
+               shown at that price but nothing is billed."""
+    p["list_rate"], exact = list_price(p.get("edition"), p.get("region"))
+    region = str(p.get("region") or "").split(".")[-1] or "your region"
+    where = region if exact else "AWS US East (your region may cost more)"
+    ed = p.get("edition") or "Enterprise (assumed)"
+    contract = p.get("contract")
+    p["billed_note"] = ""
+    if contract in ("Trial", "Extended trial"):
+        p["rate"], p["rate_from"] = p["list_rate"], "trial, on-demand price"
+        p["rate_note"] = (f"Trial usage is drawn from the free balance at the {ed} on-demand price in {where}. "
+                          "Amounts show what the usage is worth; nothing is invoiced until the account is upgraded.")
+        p["billed_note"] = "Free usage, not billed"
+    elif p.get("contract_rate"):
+        p["rate"], p["rate_from"] = p["contract_rate"], "contract rate sheet"
+        p["rate_note"] = "Effective rate per credit from your rate sheet, after any discounts."
+    elif p.get("billed_rate"):
+        p["rate"], p["rate_from"] = p["billed_rate"], "billed usage"
+        p["rate_note"] = "Invoiced amount per compute credit over the last 30 days."
+    else:
+        p["rate"], p["rate_from"] = p["list_rate"], "list price"
+        p["rate_note"] = (f"On-demand list price for {ed} in {where}. Grant the app role access to "
+                          "ORGANIZATION_USAGE so it can read your exact contract rate.")
 
 
 def account_profile():
@@ -1027,17 +1126,18 @@ def account_profile():
     try:
         return _account_profile(session_context()[1], backend())
     except Exception as exc:
-        return {"source": "unknown", "checks": [("Profile", False, f"{type(exc).__name__}")], "rate": None,
-                "rate_from": None, "contract": "Unknown", "edition": None, "service_rates": {}, "balance_mix": {},
-                "currency": "USD"}
+        p = {"source": "unknown", "checks": [("Profile", False, f"{type(exc).__name__}")], "contract": "Unknown",
+             "edition": None, "service_rates": {}, "balance_mix": {}, "currency": "USD"}
+        _price_model(p)
+        return p
 
 
 def auto_rate():
-    """(rate, label) the app uses for USD when the viewer has not set one."""
+    """(price of one credit, where it came from) for this account. Always set by the account type."""
     p = account_profile()
     if p.get("rate"):
         return float(p["rate"]), p.get("rate_from") or "detected"
-    return 3.0, "default (Enterprise list price)"
+    return LIST_PRICE["Enterprise"], "list price"
 
 
 def storage_price_tb():
@@ -2645,7 +2745,7 @@ def page_overview():
         order = [c for c in CATEGORY_COLORS if c in set(data["CATEGORY"])]
         show(chart_stacked(data, "BUCKET", "VALUE", "CATEGORY", grain, CATEGORY_COLORS, order, height=310,
                            prev=prev_line, y_title=unit_title(f)))
-    with right, card("What changed", f"Largest movers vs {f.prev_text}" if f.compare else "Turn on Compare in Options to see changes"):
+    with right, card("What changed", f"Largest movers vs {f.prev_text}" if f.compare else "Turn on Compare under Period to see changes"):
         if f.compare:
             movers_panel(cur, prev, f)
 
@@ -4263,7 +4363,11 @@ def account_card(f):
     if p.get("billed_rate") and p.get("rate_from") != "billed usage":
         rows.append(("Billed per credit, 30 days", f"{f.sym}{p['billed_rate']:,.2f}"))
     if p.get("list_rate"):
-        rows.append(("List price for this edition", f"${p['list_rate']:,.2f} (AWS US East, on demand)"))
+        exact = list_price(p.get("edition"), p.get("region"))[1]
+        where = str(p.get("region") or "").split(".")[-1] if exact else "AWS US East"
+        rows.append(("List price for this edition", f"${p['list_rate']:,.2f} ({where}, on demand)"))
+    if p.get("billed_note"):
+        rows.append(("Billing", p["billed_note"]))
     if p.get("storage_rate_tb"):
         rows.append(("Storage", f"{f.sym}{p['storage_rate_tb']:,.2f} per TB-month"))
     if p.get("currency"):
@@ -4282,12 +4386,13 @@ def capacity_card(f):
     """Pre-purchased capacity: what is left, how fast it burns, and whether it lasts to the contract end."""
     p = account_profile()
     left, burn, end = numv(p.get("capacity_left")) + numv(p.get("rollover_left")), numv(p.get("daily_burn")), p.get("contract_end")
-    if p.get("contract") == "Trial" and numv(p.get("free_left")) > 0:
+    if p.get("contract") in ("Trial", "Extended trial") and numv(p.get("free_left")) > 0:
         with card("Free trial balance", "Free usage credits left on this trial"):
             days = p.get("trial_days_left")
             kpi("Free usage left", f"{f.sym}{numv(p['free_left']):,.0f}",
                 f"{days} days left in the trial" if days is not None else None, good_when="up",
-                help="From ORGANIZATION_USAGE.REMAINING_BALANCE_DAILY. A trial ends after 30 days or when this reaches zero.")
+                help="From ORGANIZATION_USAGE.REMAINING_BALANCE_DAILY. A trial ends when its days run out (30, or 120 "
+                     "for student and event trials) or when this reaches zero.")
         return
     if p.get("contract") != "Capacity" or left <= 0:
         return
@@ -4503,7 +4608,7 @@ def trust_checks(f, start, end, r=None):
         out.append(("Money matches Snowflake's charge", "Skipped", "ORGANIZATION_USAGE not readable",
                     "Grant SNOWFLAKE.ORGANIZATION_BILLING_VIEWER to check money against the bill."))
     # 4. Price per credit is a real contract price
-    real = f.rate_from in ("contract rate sheet", "billed usage", "set by you")
+    real = f.rate_from in ("contract rate sheet", "billed usage", "trial, on-demand price")
     out.append(("Price per credit is your real price", "Pass" if real else "Warn",
                 f"{f.sym}{f.rate:,.2f} · {f.rate_from}",
                 "A list price can differ from your contract by 10–40%. It is the most common reason money totals differ."))
@@ -4640,6 +4745,326 @@ def accuracy_section(f):
                        "reconcile_with_snowsight.sql runs the same comparison in a worksheet.")
 
 
+# -----------------------------------------------------------------------------
+# My account: exactly what Snowflake reports for this account, read live
+# -----------------------------------------------------------------------------
+ACCOUNT_SQL = {
+    "identity": "SELECT CURRENT_ACCOUNT_NAME() AS ACCOUNT_NAME, CURRENT_ACCOUNT() AS ACCOUNT_LOCATOR, "
+                "CURRENT_ORGANIZATION_NAME() AS ORGANIZATION, CURRENT_REGION() AS REGION, CURRENT_VERSION() AS VERSION, "
+                "CURRENT_USER() AS APP_USER, CURRENT_ROLE() AS APP_ROLE, CURRENT_WAREHOUSE() AS APP_WAREHOUSE",
+    "metering": "SELECT USAGE_DATE, SERVICE_TYPE, SUM(CREDITS_USED_COMPUTE) AS COMPUTE, "
+                "SUM(CREDITS_USED_CLOUD_SERVICES) AS CLOUD_SERVICES, SUM(CREDITS_USED) AS USED, "
+                "SUM(CREDITS_ADJUSTMENT_CLOUD_SERVICES) AS ADJUSTMENT, SUM(CREDITS_BILLED) AS BILLED "
+                "FROM SNOWFLAKE.ACCOUNT_USAGE.METERING_DAILY_HISTORY "
+                "WHERE USAGE_DATE BETWEEN '{start}'::DATE AND '{end}'::DATE GROUP BY 1, 2",
+    "currency": "SELECT USAGE_DATE, SERVICE_TYPE, RATING_TYPE, BALANCE_SOURCE, CURRENCY, SUM(USAGE) AS USAGE, "
+                "SUM(USAGE_IN_CURRENCY) AS AMOUNT FROM SNOWFLAKE.ORGANIZATION_USAGE.USAGE_IN_CURRENCY_DAILY "
+                "WHERE ACCOUNT_LOCATOR = CURRENT_ACCOUNT() AND USAGE_DATE BETWEEN '{start}'::DATE AND '{end}'::DATE "
+                "GROUP BY 1, 2, 3, 4, 5",
+    "balance": "SELECT DATE, CURRENCY, FREE_USAGE_BALANCE, CAPACITY_BALANCE, ROLLOVER_BALANCE, "
+               "ON_DEMAND_CONSUMPTION_BALANCE FROM SNOWFLAKE.ORGANIZATION_USAGE.REMAINING_BALANCE_DAILY "
+               "WHERE DATE >= DATEADD(day, -90, CURRENT_DATE()) ORDER BY DATE",
+    "storage": "SELECT * FROM SNOWFLAKE.ACCOUNT_USAGE.STORAGE_USAGE "
+               "WHERE USAGE_DATE >= DATEADD(day, -35, CURRENT_DATE()) ORDER BY USAGE_DATE",
+    "objects": "SELECT (SELECT COUNT(*) FROM SNOWFLAKE.ACCOUNT_USAGE.DATABASES WHERE DELETED IS NULL) AS DATABASES, "
+               "(SELECT COUNT(*) FROM SNOWFLAKE.ACCOUNT_USAGE.USERS WHERE DELETED_ON IS NULL AND NOT COALESCE(TRY_TO_BOOLEAN(TO_VARCHAR(DISABLED)), FALSE)) AS ACTIVE_USERS, "
+               "(SELECT COUNT(DISTINCT WAREHOUSE_NAME) FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY "
+               "  WHERE START_TIME >= DATEADD(day, -30, CURRENT_TIMESTAMP())) AS ACTIVE_WAREHOUSES",
+    "warehouses": "SHOW WAREHOUSES",
+}
+ACCOUNT_GRANTS = {
+    "metering": "GRANT IMPORTED PRIVILEGES ON DATABASE SNOWFLAKE TO ROLE <app_owner_role>;",
+    "storage": "GRANT IMPORTED PRIVILEGES ON DATABASE SNOWFLAKE TO ROLE <app_owner_role>;",
+    "objects": "GRANT IMPORTED PRIVILEGES ON DATABASE SNOWFLAKE TO ROLE <app_owner_role>;",
+    "currency": "GRANT DATABASE ROLE SNOWFLAKE.ORGANIZATION_BILLING_VIEWER TO ROLE <app_owner_role>;",
+    "balance": "GRANT DATABASE ROLE SNOWFLAKE.ORGANIZATION_BILLING_VIEWER TO ROLE <app_owner_role>;",
+    "warehouses": "GRANT MONITOR ON WAREHOUSE <name> TO ROLE <app_owner_role>;  -- per warehouse",
+}
+ACCOUNT_SOURCE_NAMES = {
+    "identity": "Session context functions", "metering": "ACCOUNT_USAGE.METERING_DAILY_HISTORY",
+    "currency": "ORGANIZATION_USAGE.USAGE_IN_CURRENCY_DAILY", "balance": "ORGANIZATION_USAGE.REMAINING_BALANCE_DAILY",
+    "storage": "ACCOUNT_USAGE.STORAGE_USAGE", "objects": "ACCOUNT_USAGE.DATABASES / USERS / WAREHOUSE_METERING_HISTORY",
+    "warehouses": "SHOW WAREHOUSES",
+}
+
+
+def _demo_account(name, start, end):
+    """Sample frames with the same columns as the live queries."""
+    rng = np.random.default_rng(7)
+    p = account_profile()
+    if name == "identity":
+        return pd.DataFrame([{"ACCOUNT_NAME": p.get("account"), "ACCOUNT_LOCATOR": p.get("locator"),
+                              "ORGANIZATION": p.get("org"), "REGION": p.get("region"), "VERSION": "9.40.1",
+                              "APP_USER": "PREVIEW.USER", "APP_ROLE": "FINOPS_VIEWER", "APP_WAREHOUSE": "FINOPS_WH"}])
+    if name in ("metering", "currency"):
+        days = pd.date_range(start, end, freq="D")
+        svc = {"WAREHOUSE_METERING": 38.0, "AI_SERVICES": 6.5, "SERVERLESS_TASK": 2.2, "AUTO_CLUSTERING": 1.1,
+               "PIPE": 0.8, "SNOWPARK_CONTAINER_SERVICES": 1.6}
+        rows = []
+        for d in days:
+            for k, base in svc.items():
+                used = max(0.0, base * rng.uniform(0.6, 1.3) * (0.55 if d.weekday() >= 5 else 1))
+                cs = used * 0.06 if k == "WAREHOUSE_METERING" else 0.0
+                adj = -min(cs, used * 0.1)
+                rows.append({"USAGE_DATE": d, "SERVICE_TYPE": k, "COMPUTE": used, "CLOUD_SERVICES": cs,
+                             "USED": used + cs, "ADJUSTMENT": adj, "BILLED": used + cs + adj})
+        m = pd.DataFrame(rows)
+        if name == "metering":
+            return m
+        trial = p.get("contract") in ("Trial", "Extended trial")
+        return m.assign(RATING_TYPE="compute", BALANCE_SOURCE="free usage" if trial else "capacity",
+                        CURRENCY="USD", USAGE=m["BILLED"], AMOUNT=m["BILLED"] * float(p.get("rate") or 3.0)
+                        )[["USAGE_DATE", "SERVICE_TYPE", "RATING_TYPE", "BALANCE_SOURCE", "CURRENCY", "USAGE", "AMOUNT"]]
+    if name == "balance":
+        d90 = pd.date_range(today_utc() - timedelta(days=89), today_utc() - timedelta(days=1), freq="D")
+        trial = p.get("contract") in ("Trial", "Extended trial")
+        n = np.arange(len(d90))
+        out = pd.DataFrame({"DATE": d90, "CURRENCY": "USD", "FREE_USAGE_BALANCE": 0.0,
+                            "CAPACITY_BALANCE": 0.0 if trial else 250_000 - n * 742.0,
+                            "ROLLOVER_BALANCE": 0.0, "ON_DEMAND_CONSUMPTION_BALANCE": 0.0})
+        if trial:  # the free balance starts at $400 on the day the account was created
+            age = int(p.get("account_age_days") or 30)
+            out = out.tail(age).reset_index(drop=True)
+            left = numv(p.get("free_left"), 0.0)
+            out["FREE_USAGE_BALANCE"] = np.linspace(400.0, left, len(out))
+        return out
+    if name == "storage":
+        d35 = pd.date_range(today_utc() - timedelta(days=34), today_utc() - timedelta(days=1), freq="D")
+        g = np.linspace(41, 44, len(d35)) * (1e9 if p.get("contract") in ("Trial", "Extended trial") else 1e12)
+        return pd.DataFrame({"USAGE_DATE": d35, "STORAGE_BYTES": g, "STAGE_BYTES": g * 0.04,
+                             "FAILSAFE_BYTES": g * 0.11, "HYBRID_TABLE_STORAGE_BYTES": 0.0})
+    if name == "objects":
+        return pd.DataFrame([{"DATABASES": 14, "ACTIVE_USERS": 63, "ACTIVE_WAREHOUSES": 7}])
+    if name == "warehouses":
+        return pd.DataFrame([
+            ("ANALYTICS_WH", "STARTED", "STANDARD", "Large", 1, 3, 600, "true", "ECONOMY"),
+            ("ETL_WH", "SUSPENDED", "STANDARD", "Medium", 1, 1, 60, "true", "STANDARD"),
+            ("DEV_WH", "STARTED", "STANDARD", "Small", 1, 1, 3600, "true", "STANDARD"),
+            ("BI_WH", "SUSPENDED", "STANDARD", "Small", 1, 2, 300, "true", "STANDARD"),
+            ("FINOPS_WH", "SUSPENDED", "STANDARD", "X-Small", 1, 1, 60, "true", "STANDARD"),
+        ], columns=["NAME", "STATE", "TYPE", "SIZE", "MIN_CLUSTER_COUNT", "MAX_CLUSTER_COUNT", "AUTO_SUSPEND",
+                    "AUTO_RESUME", "SCALING_POLICY"])
+    return pd.DataFrame()
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def _account_read(name, start, end, role, source):
+    """(DataFrame or None, error or None) for one account source. Never raises."""
+    if source == "demo":
+        return _demo_account(name, start, end), None
+    try:
+        df = _sql(ACCOUNT_SQL[name].format(start=f"{start:%Y-%m-%d}", end=f"{end:%Y-%m-%d}"))
+        df.columns = [str(c).strip('"').upper() for c in df.columns]
+        # Snowflake NUMBER arrives as decimal.Decimal; _normalize turns it into float and dates into datetimes
+        return _normalize(df), None
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {str(exc).splitlines()[0][:200] if str(exc) else ''}"
+
+
+def account_read(name, f):
+    df, err = _account_read(name, f.start, f.end, session_context()[1], backend())
+    st.session_state.setdefault("_account_reads", {})[name] = err
+    return df, err
+
+
+def _no_access(name, err):
+    st.caption(f"Not readable by the app's role: {err}")
+    st.code(ACCOUNT_GRANTS.get(name, ""), language="sql")
+
+
+def _tb(v):
+    return numv(v) / 1e12
+
+
+def page_account():
+    f = Filters()
+    p = account_profile()
+    if is_demo():
+        reason = connection_error()
+        st.warning("**This page is showing sample data, not your account.** The app could not connect to Snowflake"
+                   + (f": `{reason}`" if reason else ".")
+                   + " Run it as a Streamlit app inside Snowflake, or add a `[connections.snowflake]` entry to "
+                     "`.streamlit/secrets.toml` when running locally. The app retries the connection every minute.",
+                   icon=":material/warning:")
+
+    ident, ierr = account_read("identity", f)
+    objs, _ = account_read("objects", f)
+    r = ident.iloc[0] if ident is not None and not ident.empty else {}
+    o = objs.iloc[0] if objs is not None and not objs.empty else {}
+    left, right = st.columns([1.15, 1], gap="medium")
+    with left, card("This account", "Read live from Snowflake"):
+        region = txt(r.get("REGION") if hasattr(r, "get") else None) or p.get("region") or ""
+        rows = [("Account", txt(r.get("ACCOUNT_NAME")) if len(r) else p.get("account") or "—"),
+                ("Account locator", txt(r.get("ACCOUNT_LOCATOR")) if len(r) else "—"),
+                ("Organization", txt(r.get("ORGANIZATION")) if len(r) else p.get("org") or "—"),
+                ("Region", str(region).split(".")[-1] or "—"),
+                ("Cloud", _cloud_of(region)[0] or "—"),
+                ("Snowflake version", txt(r.get("VERSION")) if len(r) else "—"),
+                ("Edition", (p.get("edition") or "Unknown") + (f" ({p['edition_from']})" if p.get("edition_from") else "")),
+                ("Account type", (p.get("contract") or "Unknown") + (f" · {p['contract_note']}" if p.get("contract_note") else ""))]
+        if p.get("trial_days_left") is not None:
+            rows.append(("Trial days left", str(p["trial_days_left"])))
+        if p.get("account_age_days") is not None:
+            rows.append(("Account age", f"{p['account_age_days']} days"))
+        rows.append(("Price per credit", f"{f.sym}{f.rate:,.2f} ({f.rate_from})"))
+        if len(r):
+            rows.append(("App runs as", f"{txt(r.get('APP_ROLE'))} on {txt(r.get('APP_WAREHOUSE')) or 'no warehouse'}"))
+        md(st, "<div class='ci-kv'>" + "".join(f"<span>{html.escape(k)}</span><b>{html.escape(str(v))}</b>" for k, v in rows)
+           + "</div>", unsafe_allow_html=True)
+        if p.get("rate_note"):
+            st.caption(p["rate_note"])
+        if ierr:
+            st.caption(f"Session context unavailable: {ierr}")
+    with right, card("What is in it", "Live counts"):
+        a, b, c = st.columns(3)
+        with a:
+            kpi("Databases", f"{int(numv(o.get('DATABASES'))):,}" if len(o) else "—")
+        with b:
+            kpi("Active users", f"{int(numv(o.get('ACTIVE_USERS'))):,}" if len(o) else "—", help="Not disabled, not dropped.")
+        with c:
+            kpi("Warehouses used", f"{int(numv(o.get('ACTIVE_WAREHOUSES'))):,}" if len(o) else "—", help="Ran at least once in the last 30 days.")
+        bal, berr = account_read("balance", f)
+        if bal is not None and not bal.empty:
+            last = bal.iloc[-1]
+            parts = [("Free usage", "FREE_USAGE_BALANCE"), ("Capacity", "CAPACITY_BALANCE"),
+                     ("Rollover", "ROLLOVER_BALANCE"), ("On-demand owed", "ON_DEMAND_CONSUMPTION_BALANCE")]
+            cur = txt(last.get("CURRENCY"), "USD")
+            sym = CURRENCY_SYMBOLS.get(cur, cur + " ")
+            vals = [(k, abs(numv(last.get(c)))) for k, c in parts if c in bal.columns and abs(numv(last.get(c))) > 0]
+            st.markdown(f"**Remaining balance** · {pd.to_datetime(last['DATE']):%d %b %Y}")
+            md(st, "<div class='ci-kv'>" + "".join(f"<span>{k}</span><b>{sym}{v:,.2f}</b>" for k, v in vals)
+               + "</div>" if vals else "<span class='ci-note'>No balance left on any bucket.</span>", unsafe_allow_html=True)
+            long = bal.melt("DATE", [c for _, c in parts if c in bal.columns], var_name="BUCKET_NAME", value_name="V")
+            long = long[long["V"].abs() > 0]
+            if not long.empty:
+                long["BUCKET_NAME"] = long["BUCKET_NAME"].map(dict((c, k) for k, c in parts))
+                long["V"] = long["V"].abs()
+                show(chart_lines(long, "DATE", "V", "BUCKET_NAME", "Day", height=170, y_title=cur))
+        elif berr:
+            st.markdown("**Remaining balance**")
+            _no_access("balance", berr)
+
+    # Credits, exactly as metered and billed
+    met, merr = account_read("metering", f)
+    with card("Credits used and billed", f"METERING_DAILY_HISTORY · {f.range_text} · data lags up to 3 hours"):
+        if met is None:
+            _no_access("metering", merr)
+        elif met.empty:
+            empty("No metered usage in this period")
+        else:
+            used, comp, cs = num(met, "USED"), num(met, "COMPUTE"), num(met, "CLOUD_SERVICES")
+            adj, billed = num(met, "ADJUSTMENT"), num(met, "BILLED")
+            k1, k2, k3, k4 = st.columns(4)
+            with k1:
+                kpi("Credits used", f"{used:,.2f}", help="Compute plus cloud services, before the daily adjustment.")
+            with k2:
+                kpi("Cloud services", f"{cs:,.2f}", help="Cloud services credits. Only the part above 10% of daily compute is billed.")
+            with k3:
+                kpi("Cloud services adjustment", f"{adj:,.2f}", help="Credits Snowflake did not bill (the daily 10% allowance).")
+            with k4:
+                kpi("Credits billed", f"{billed:,.2f}", alt=f"≈ {f.sym}{billed * f.rate:,.2f}",
+                    help=f"Credits billed × {f.sym}{f.rate:,.2f} per credit ({f.rate_from}). "
+                         + (p.get("billed_note") or ""))
+            grain = grain_for(f.days)
+            d = met.assign(BUCKET=bucket(met["USAGE_DATE"], grain), SERVICE=met["SERVICE_TYPE"].map(service_label))
+            g = d.groupby(["BUCKET", "SERVICE"], as_index=False)["BILLED"].sum()
+            g["VALUE"] = scale(g["BILLED"], f)
+            show(chart_stacked(g, "BUCKET", "VALUE", "SERVICE", grain, entity_colors(g["SERVICE"].unique()),
+                               height=260, y_title=unit_title(f)))
+            by = (met.groupby("SERVICE_TYPE", as_index=False)[["COMPUTE", "CLOUD_SERVICES", "ADJUSTMENT", "BILLED"]].sum()
+                  .sort_values("BILLED", ascending=False))
+            by.insert(1, "Service", by["SERVICE_TYPE"].map(service_label))
+            by["Share"] = by["BILLED"] / max(billed, 1e-9)
+            by[f"Billed ({f.currency})"] = by["BILLED"] * f.rate
+            table(by.drop(columns="SERVICE_TYPE").rename(columns={
+                "COMPUTE": "Compute credits", "CLOUD_SERVICES": "Cloud services credits",
+                "ADJUSTMENT": "Adjustment", "BILLED": "Credits billed"}),
+                {"Compute credits": st.column_config.NumberColumn(format="%.2f"),
+                 "Cloud services credits": st.column_config.NumberColumn(format="%.2f"),
+                 "Adjustment": st.column_config.NumberColumn(format="%.2f"),
+                 "Credits billed": st.column_config.NumberColumn(format="%.2f"),
+                 "Share": st.column_config.ProgressColumn(format="percent", min_value=0, max_value=1),
+                 f"Billed ({f.currency})": st.column_config.NumberColumn(format=f"{f.sym}%.2f")})
+
+    # Money, exactly as Snowflake rated it
+    cur_df, cerr = account_read("currency", f)
+    with card("Spend in money, as Snowflake rated it", f"USAGE_IN_CURRENCY_DAILY · {f.range_text}"):
+        if cur_df is None:
+            st.caption("The exact amount in your currency needs organization billing access. Until then the figures "
+                       f"above use {f.sym}{f.rate:,.2f} per credit ({f.rate_from}).")
+            _no_access("currency", cerr)
+        elif cur_df.empty:
+            empty("No rated usage in this period", "Organization usage lags up to 72 hours.")
+        else:
+            ccy = txt(cur_df["CURRENCY"].dropna().iloc[0], "USD") if cur_df["CURRENCY"].notna().any() else "USD"
+            sym = CURRENCY_SYMBOLS.get(ccy, ccy + " ")
+            total = num(cur_df, "AMOUNT")
+            src = cur_df.groupby(cur_df["BALANCE_SOURCE"].astype(str).str.lower())["AMOUNT"].sum()
+            k1, k2, k3 = st.columns(3)
+            with k1:
+                kpi("Total rated", f"{sym}{total:,.2f}", help="Every rating type (compute, storage, data transfer...) for this account.")
+            with k2:
+                free = float(src.get("free usage", 0))
+                kpi("From free usage", f"{sym}{free:,.2f}", help="Paid by the trial's free balance; not invoiced.")
+            with k3:
+                kpi("Invoiced or drawn from contract", f"{sym}{total - free:,.2f}", help="Capacity, rollover and overage.")
+            by = (cur_df.groupby(["RATING_TYPE", "SERVICE_TYPE", "BALANCE_SOURCE"], as_index=False)[["USAGE", "AMOUNT"]].sum()
+                  .sort_values("AMOUNT", ascending=False))
+            by["Per unit"] = by["AMOUNT"] / by["USAGE"].where(by["USAGE"] != 0)
+            table(by.rename(columns={"RATING_TYPE": "Rating type", "SERVICE_TYPE": "Service", "BALANCE_SOURCE": "Paid from",
+                                     "USAGE": "Usage", "AMOUNT": f"Amount ({ccy})"}),
+                  {"Usage": st.column_config.NumberColumn(format="%.3f"),
+                   f"Amount ({ccy})": st.column_config.NumberColumn(format=f"{sym}%.2f"),
+                   "Per unit": st.column_config.NumberColumn(format=f"{sym}%.3f")})
+
+    a, b = st.columns([1, 1.25], gap="medium")
+    with a, card("Storage now", "STORAGE_USAGE · latest day, average bytes"):
+        stor, serr = account_read("storage", f)
+        if stor is None:
+            _no_access("storage", serr)
+        elif stor.empty:
+            empty("No storage history yet")
+        else:
+            last = stor.iloc[-1]
+            parts = [("Tables", "STORAGE_BYTES"), ("Stages", "STAGE_BYTES"), ("Fail-safe", "FAILSAFE_BYTES"),
+                     ("Hybrid tables", "HYBRID_TABLE_STORAGE_BYTES")]
+            vals = [(k, _tb(last.get(c))) for k, c in parts if c in stor.columns]
+            tot = sum(v for _, v in vals)
+            price = storage_price_tb()
+            kpi("Total storage", f"{tot:,.3f} TB", alt=f"≈ {f.sym}{tot * price:,.2f} per month",
+                help=f"At {f.sym}{price:,.2f} per TB-month ({'contract rate' if p.get('storage_rate_tb') else 'on-demand list price'}).")
+            md(st, "<div class='ci-kv'>" + "".join(f"<span>{k}</span><b>{v:,.3f} TB</b>" for k, v in vals)
+               + "</div>", unsafe_allow_html=True)
+    with b, card("Warehouses", "SHOW WAREHOUSES · current settings"):
+        wh, werr = account_read("warehouses", f)
+        if wh is None:
+            _no_access("warehouses", werr)
+        elif wh.empty:
+            empty("No warehouses visible to the app's role")
+        else:
+            cols = [c for c in ["NAME", "STATE", "SIZE", "TYPE", "MIN_CLUSTER_COUNT", "MAX_CLUSTER_COUNT", "AUTO_SUSPEND",
+                                "AUTO_RESUME", "SCALING_POLICY"] if c in wh.columns]
+            w = wh[cols].copy()
+            if "SIZE" in w.columns:
+                w["Credits per hour"] = w["SIZE"].map(lambda s: WAREHOUSE_CREDITS_PER_HOUR.get(
+                    str(s).upper().replace("-", "").replace("_", "").replace(" ", "")))
+            table(w.rename(columns=lambda c: c.replace("_", " ").capitalize()),
+                  {"Credits per hour": st.column_config.NumberColumn(format="%g", help="Standard warehouse, one cluster.")})
+
+    with st.expander("Where every number on this page comes from"):
+        reads = st.session_state.get("_account_reads", {})
+        table(pd.DataFrame([{"Source": ACCOUNT_SOURCE_NAMES[k], "Readable": reads.get(k) is None,
+                             "Error": reads.get(k) or "", "Grant if missing": ACCOUNT_GRANTS.get(k, "") if reads.get(k) else ""}
+                            for k in ACCOUNT_SQL if k in reads]),
+              {"Readable": st.column_config.CheckboxColumn()})
+        st.caption("Streamlit in Snowflake runs every query with the app owner's role. Grants go to that role.")
+
+
+WAREHOUSE_CREDITS_PER_HOUR = {"XSMALL": 1, "SMALL": 2, "MEDIUM": 4, "LARGE": 8, "XLARGE": 16, "XXLARGE": 32,
+                              "2XLARGE": 32, "XXXLARGE": 64, "3XLARGE": 64, "X4LARGE": 128, "4XLARGE": 128,
+                              "5XLARGE": 256, "6XLARGE": 512}
+
+
 # =============================================================================
 # App shell: navigation, one global filter bar, sidebar status.
 # =============================================================================
@@ -4654,6 +5079,7 @@ PAGE_META = {  # title: (subtitle, uses the date range)
     "Budget & forecast": ("This month against budget, with forecast, spikes and guardrails.", False),
     "Access": ("Accounts, MFA and sign-ins.", True),
     "Data health": ("Is the data complete and fresh? Sources, timing and pricing.", False),
+    "My account": ("Exactly what Snowflake reports for this account: type, credits, money, balance and storage.", True),
 }
 
 
@@ -4699,20 +5125,21 @@ def account_chips(f=None):
         bits.append(f"<span class='ci-chip'><b>{html.escape(p['edition'])}</b> edition</span>")
     if p.get("contract") and p["contract"] != "Unknown":
         extra = ""
-        if p["contract"] == "Trial" and p.get("trial_days_left") is not None:
+        if p["contract"] in ("Trial", "Extended trial") and p.get("trial_days_left") is not None:
             extra = f" · {p['trial_days_left']} days left"
         bits.append(f"<span class='ci-chip'><b>{html.escape(p['contract'])}</b>{extra}</span>")
     src = {"contract rate sheet": "contract rate", "billed usage": "billed rate", "list price": "list price",
-           "set by you": "set by you"}.get(f.rate_from, f.rate_from)
-    if f.rate_from in ("contract rate sheet", "billed usage", "set by you"):
-        bits.append(f"<span class='ci-chip'><b>{f.sym}{f.rate:,.2f}</b> per credit · {html.escape(str(src))}</span>")
+           "trial, on-demand price": "on-demand price, free usage"}.get(f.rate_from, f.rate_from)
+    if f.rate_from != "list price":
+        bits.append(f"<span class='ci-chip' title='{html.escape(p.get('rate_note') or '', quote=True)}'>"
+                    f"<b>{f.sym}{f.rate:,.2f}</b> per credit · {html.escape(str(src))}</span>")
     else:  # an estimated price is the most common reason money differs from the bill: say so
         bits.append(f"<span class='ci-chip' style='border-color:#efd9a7;background:#fffaf0' title='Your contract price "
-                    f"could not be read, so money uses a list price. Set it under Options, or grant ORGANIZATION_USAGE "
-                    f"access (Data health).'><span class='ci-dot' style='background:{STATUS['warning']};margin-right:0'></span>"
+                    f"could not be read, so money uses the list price. Grant ORGANIZATION_USAGE access (My account "
+                    f"shows the exact GRANT).'><span class='ci-dot' style='background:{STATUS['warning']};margin-right:0'></span>"
                     f"<b>{f.sym}{f.rate:,.2f}</b> per credit · estimated ({html.escape(str(src))})</span>")
     bits.append(f"<span class='ci-chip' title='Billed = after the daily cloud-services rebate (matches the invoice). "
-                f"Metered = before it. Change under Options.'><b>{f.basis}</b> credits</span>")
+                f"Metered = before it. Change under Period.'><b>{f.basis}</b> credits</span>")
     if p.get("region"):
         bits.append(f"<span class='ci-chip'>{html.escape(str(p['region']).split('.')[-1])}</span>")
     return "".join(bits)
@@ -4724,7 +5151,8 @@ def top_bar(title):
     st.session_state.setdefault("f_period", DEFAULT_PERIOD)
     st.session_state.setdefault("f_compare", True)
     st.session_state.setdefault("f_unit", "Credits")
-    st.session_state.setdefault("f_rate_mode", "Auto")
+    for stale in ("f_rate_mode", "f_rate", "_last_f_rate_mode"):
+        st.session_state.pop(stale, None)
     st.session_state.setdefault("f_basis", "Billed")
     md(st, f"<div class='ci-title'>{title}</div><div class='ci-sub'>{subtitle}</div>", unsafe_allow_html=True)
     f0 = Filters()
@@ -4739,7 +5167,7 @@ def top_bar(title):
                              format_func=lambda u: f0.currency if u == "USD" else u,
                              on_change=_keep_choice, args=("f_unit", "Credits"))
     with c3:
-        with st.popover("Options", icon=":material/tune:", help="Comparison, custom dates and credit price", use_container_width=True):
+        with st.popover("Period", icon=":material/tune:", help="Comparison and custom dates", use_container_width=True):
             st.toggle("Compare with previous period", key="f_compare")
             st.session_state.setdefault("f_custom", (today_utc() - timedelta(days=13), today_utc()))
             st.date_input("Custom period", key="f_custom", max_value=today_utc(),
@@ -4749,15 +5177,6 @@ def top_bar(title):
                                  on_change=_keep_choice, args=("f_basis", "Billed"),
                                  help="Billed: after the daily cloud-services rebate, as on your invoice and in Snowsight. "
                                       "Metered: credits used before the rebate.")
-            st.segmented_control("Credit price", ["Auto", "Manual"], key="f_rate_mode",
-                                 on_change=_keep_choice, args=("f_rate_mode", "Auto"),
-                                 help="Auto reads your contract rate from Snowflake. Manual lets you type one.")
-            if st.session_state.get("f_rate_mode") == "Manual":
-                st.session_state.setdefault("f_rate", round(auto_rate()[0], 2))
-                st.number_input(f"{f0.currency} per credit", min_value=0.1, max_value=50.0, step=0.05, key="f_rate")
-            else:
-                r, src = auto_rate()
-                st.caption(f"Using {f0.sym}{r:,.2f} per credit from the {src}. Details on Data health.")
     f = Filters()
     bits = []
     if uses_range:
@@ -4778,7 +5197,7 @@ def sidebar_status():
         st.divider()
         if is_demo():
             md(st, "<div class='ci-side-note'><span class='ci-dot' style='background:#d59a1c'></span><b>Sample data</b>"
-                   "<br>Connect Snowflake to see your account.</div>", unsafe_allow_html=True)
+                   "<br>Not connected to Snowflake. Open My account for the reason.</div>", unsafe_allow_html=True)
         else:
             user, role = session_context()
             md(st, f"<div class='ci-side-note'><span class='ci-dot' style='background:#2f8a52'></span>Connected as "
@@ -4806,6 +5225,7 @@ def main():
                     st.Page(page_platform, title="Platform", icon=":material/database:", url_path="platform")],
         "Govern": [st.Page(page_budget, title="Budget & forecast", icon=":material/account_balance_wallet:", url_path="budget"),
                    st.Page(page_access, title="Access", icon=":material/shield_person:", url_path="access"),
+                   st.Page(page_account, title="My account", icon=":material/account_circle:", url_path="account"),
                    st.Page(page_health, title="Data health", icon=":material/monitor_heart:", url_path="health")],
     }
     for group in nav.values():
