@@ -26,7 +26,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.5.0"
 SCHEMA = "ECOMMERCE_DEV.COST_ANALYTICS"
 CACHE_TTL = 1800           # seconds; shared by every viewer. ACCOUNT_USAGE itself lags 45 min - 3 h,
                            # so re-reading more often only re-downloads the same numbers.
@@ -336,7 +336,8 @@ def _connect():
 def _set_statement_timeout(conn):
     """Cap every query this app runs. A slow view then fails fast (and is retried later) instead of
     freezing the page; Snowflake cancels the query, so it stops using the warehouse too."""
-    sql = f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {int(QUERY_TIMEOUT_S)}"
+    # TIMEZONE = UTC: every view that cuts days from a timestamp now cuts them like Snowflake's bill does.
+    sql = f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {int(QUERY_TIMEOUT_S)} TIMEZONE = 'UTC'"
     for run in (lambda: conn.cursor().execute(sql),
                 lambda: conn.session().sql(sql).collect(),
                 lambda: conn.query(sql, ttl=0)):
@@ -572,7 +573,23 @@ def prefetch_page(page):
     return len(jobs)
 
 
-def load(view, start=None, end=None):
+def _billed_by_service(start, end):
+    """VW_COST_BY_SERVICE on the billed basis: credits per service and UTC day after the cloud-services
+    rebate, from VW_BILLED_VS_USED (METERING_DAILY_HISTORY, Snowflake's billing table). None if unavailable."""
+    b = load("VW_BILLED_VS_USED", start, end)
+    if b.empty or not {"CREDITS_BILLED", "SERVICE_TYPE", "USAGE_DATE"} <= set(b.columns):
+        return None
+    if b["SERVICE_TYPE"].astype(str).str.upper().eq("ALL").all():
+        return None  # an all-services view can't be split by service; keep the metered breakdown
+    g = (b.groupby(["SERVICE_TYPE", "USAGE_DATE"], as_index=False)
+          .agg(TOTAL_CREDITS=("CREDITS_BILLED", "sum"), CREDITS_USED=("CREDITS_USED", "sum"),
+               CLOUD_SERVICES_ADJUSTMENT=("CLOUD_SERVICES_ADJUSTMENT", "sum")))
+    day = g.groupby("USAGE_DATE")["TOTAL_CREDITS"].transform("sum")
+    g["PCT_OF_DAILY_TOTAL"] = (g["TOTAL_CREDITS"] / day.where(day != 0, 1) * 100).round(1)
+    return g
+
+
+def load(view, start=None, end=None, basis=None):
     """Read a view for a date window. Never raises; failures are recorded for Data health.
     The read itself covers a fixed window (fetch_window) and is cached; the requested window is cut from it."""
     if view not in VIEWS:
@@ -603,6 +620,10 @@ def load(view, start=None, end=None):
         full, db_seconds, fetched, served = memo[mk][1]
         col = VIEWS[view]
         df = between(full, col, start, end) if (col and start is not None and (fs, fe) != (start, end)) else full.copy()
+        if view == "VW_COST_BY_SERVICE" and (basis or st.session_state.get("f_basis", "Billed")) == "Billed":
+            billed = _billed_by_service(start, end)
+            if billed is not None:
+                df, served = billed, served + " · billed basis (METERING_DAILY_HISTORY)"
         took = time.perf_counter() - t0
         latest = None
         if col and col in df.columns and not df.empty:
@@ -705,6 +726,9 @@ class Filters:
         self.label = ss.get("f_period", DEFAULT_PERIOD) or DEFAULT_PERIOD
         self.compare = bool(ss.get("f_compare", True))
         self.usd = ss.get("f_unit", "Credits") in ("USD", "Money")
+        # Spend basis. Billed = after the daily cloud-services rebate, what the invoice charges (default).
+        # Metered = credits used before the rebate, what each resource consumed.
+        self.basis = ss.get("f_basis", "Billed") or "Billed"
         self.rate_mode = ss.get("f_rate_mode", "Auto") or "Auto"
         if self.rate_mode == "Manual":
             self.rate, self.rate_from = float(ss.get("f_rate", 3.0) or 3.0), "set by you"
@@ -1087,14 +1111,21 @@ def demo_catalog(today_iso):
     svc["PCT_OF_DAILY_TOTAL"] = (svc["TOTAL_CREDITS"] / svc.groupby("USAGE_DATE")["TOTAL_CREDITS"].transform("sum") * 100).round(1)
     cat["VW_COST_BY_SERVICE"] = svc
 
-    # Billed vs used: cloud services are only billed above 10% of daily compute.
-    daily = svc.groupby("USAGE_DATE")["TOTAL_CREDITS"].sum()
-    cs = svc[svc.SERVICE_TYPE == "CLOUD_SERVICES"].set_index("USAGE_DATE")["TOTAL_CREDITS"]
-    bill = pd.DataFrame({"USAGE_DATE": days, "SERVICE_TYPE": "ALL",
-                         "COMPUTE_CREDITS": (daily - cs).values, "CLOUD_SERVICES_CREDITS": cs.values,
-                         "CREDITS_USED": daily.values})
-    bill["CLOUD_SERVICES_ADJUSTMENT"] = -np.minimum(bill.CLOUD_SERVICES_CREDITS, bill.COMPUTE_CREDITS * 0.10)
-    bill["CREDITS_BILLED"] = bill.CREDITS_USED + bill.CLOUD_SERVICES_ADJUSTMENT
+    # Billed vs used, per service and day like METERING_DAILY_HISTORY: cloud services are only billed above
+    # 10% of the day's compute; the daily rebate is spread over the rows that used cloud services.
+    wh_cloud = wh.groupby("USAGE_DATE")["CREDITS_CLOUD_SERVICES"].sum()
+    bill = svc[["USAGE_DATE", "SERVICE_TYPE", "TOTAL_CREDITS"]].rename(columns={"TOTAL_CREDITS": "CREDITS_USED"}).copy()
+    bill["CLOUD_SERVICES_CREDITS"] = np.where(bill.SERVICE_TYPE == "CLOUD_SERVICES", bill.CREDITS_USED,
+                                              np.where(bill.SERVICE_TYPE == "WAREHOUSE_METERING",
+                                                       bill.USAGE_DATE.map(wh_cloud).fillna(0), 0.0))
+    bill["COMPUTE_CREDITS"] = bill.CREDITS_USED - bill.CLOUD_SERVICES_CREDITS
+    day_cloud = bill.groupby("USAGE_DATE")["CLOUD_SERVICES_CREDITS"].transform("sum")
+    day_comp = bill.groupby("USAGE_DATE")["COMPUTE_CREDITS"].transform("sum")
+    day_rebate = np.minimum(day_cloud, day_comp * 0.10)
+    bill["CLOUD_SERVICES_ADJUSTMENT"] = -(day_rebate * bill.CLOUD_SERVICES_CREDITS / day_cloud.where(day_cloud > 0, 1)).round(4)
+    bill["CREDITS_BILLED"] = (bill.CREDITS_USED + bill.CLOUD_SERVICES_ADJUSTMENT).round(4)
+    bill = bill[["USAGE_DATE", "SERVICE_TYPE", "COMPUTE_CREDITS", "CLOUD_SERVICES_CREDITS", "CREDITS_USED",
+                 "CLOUD_SERVICES_ADJUSTMENT", "CREDITS_BILLED"]]
     cat["VW_BILLED_VS_USED"] = bill
 
     # Query-attributed compute per user: (compute - idle) split by who used each warehouse.
@@ -2557,7 +2588,9 @@ def page_overview():
     c1, c2, c3, c4 = st.columns(4)
     with c1:
         kpi(f"Spend · {f.label}", money(total, f), delta_text(total, ptotal, f),
-            help=f"Metered credits {f.range_text}, all services. Before the cloud-services rebate.",
+            help=(f"Billed credits {f.range_text}, all services, after the daily cloud-services rebate: the figure on your invoice "
+                  f"and in Snowsight." if f.basis == "Billed" else
+                  f"Metered credits {f.range_text}, all services, before the cloud-services rebate."),
             spark=scale(cur.groupby("USAGE_DATE")["TOTAL_CREDITS"].sum().values, f), alt=alt_money(total, f))
     with c2:
         kpi("Daily run-rate", f"{money(pace, f)}/day" if pace is not None else "—",
@@ -4291,6 +4324,7 @@ def page_health():
         kpi("Cache", f"{CACHE_TTL // 60} min", help="Each view and window is fetched once and shared by every viewer for this long.")
     with c4:
         kpi("Version", APP_VERSION, help=f"Schema {SCHEMA}")
+    accuracy_section(Filters())
     a, b = st.columns([1.6, 1], gap="medium")
     with a, card("Sources loaded this session", "Every view this session read, with freshness and timing"):
         b1, b2 = st.columns(2)
@@ -4336,6 +4370,274 @@ def page_health():
                 "- Savings figures are estimates from the last 30 days. Validate them before reporting.\n"
                 "- AI spend comes from the AI view layer (ai_spend_views.sql). AI / Cortex → Views & setup lists every view, "
                 "whether it is deployed, and its definition.")
+
+
+# -----------------------------------------------------------------------------
+# Accuracy: reconcile with Snowflake's billing, and test every number's source
+# -----------------------------------------------------------------------------
+# Two independent questions, answered with Snowflake's own billing tables:
+#   1. Does the dashboard's total match what Snowflake bills?  (reconcile)
+#      credits used -> cloud-services rebate -> credits billed -> x price -> + storage, transfer
+#      = ORGANIZATION_USAGE.USAGE_IN_CURRENCY_DAILY, line by line, with what is left unexplained.
+#   2. Can each source be trusted?  (trust_checks)
+#      two meters agree, no missing days, no double-counted rows, nothing negative or in the future,
+#      warehouses add up to warehouse metering, the price is a real contract price, days are UTC.
+RECON_TOLERANCE = 0.005   # 0.5%: below this a difference is rounding and metering latency
+CHECK_TOLERANCE = 0.01    # 1% for cross-view checks (they are built at different grains)
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def _currency_by_type(start, end, role, source):
+    """Snowflake's charges for this account by usage type, in the contract currency. None if unreadable."""
+    if source == "demo":
+        cat = demo_catalog(today_utc().isoformat())
+        b = cat["VW_BILLED_VS_USED"]
+        d = pd.to_datetime(b["USAGE_DATE"])
+        b = b[(d >= pd.Timestamp(start)) & (d <= pd.Timestamp(end))]
+        days = (end - start).days + 1
+        rate = 2.61
+        comp, cs = float(b["COMPUTE_CREDITS"].sum()), float(b["CLOUD_SERVICES_CREDITS"].sum())
+        adj = float(b["CLOUD_SERVICES_ADJUSTMENT"].sum())
+        rows = [("compute", "compute", "USD", comp, comp * rate),
+                ("cloud services", "compute", "USD", cs, cs * rate),
+                ("adjustment for included cloud services", "compute", "USD", adj, adj * rate),
+                ("storage", "storage", "USD", 3.16 * days / 30.4, 3.16 * 23.0 * days / 30.4),
+                ("data transfer", "data_transfer", "USD", 0.064 * days / 30, 0.064 * 90.0 * days / 30)]
+        return pd.DataFrame(rows, columns=["USAGE_TYPE", "RATING_TYPE", "CURRENCY", "USAGE", "AMOUNT"])
+    try:
+        return _sql(
+            "SELECT USAGE_TYPE, RATING_TYPE, CURRENCY, SUM(USAGE) AS USAGE, SUM(USAGE_IN_CURRENCY) AS AMOUNT "
+            "FROM SNOWFLAKE.ORGANIZATION_USAGE.USAGE_IN_CURRENCY_DAILY "
+            f"WHERE ACCOUNT_LOCATOR = CURRENT_ACCOUNT() AND USAGE_DATE BETWEEN '{start:%Y-%m-%d}' AND '{end:%Y-%m-%d}' "
+            "GROUP BY 1, 2, 3")
+    except Exception:
+        return None
+
+
+def currency_by_type(start, end):
+    try:
+        return _currency_by_type(start, end, session_context()[1], backend())
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _session_timezone(role, source):
+    if source == "demo":
+        return "UTC"
+    try:
+        df = _sql("SHOW PARAMETERS LIKE 'TIMEZONE' IN SESSION")
+        return str(df["VALUE"].iloc[0])
+    except Exception:
+        return None
+
+
+def reconcile(f, start, end):
+    """The waterfall from Snowflake's credits to Snowflake's bill, and the dashboard's place in it."""
+    shown = load("VW_COST_BY_SERVICE", start, end)                      # what the pages show now
+    metered = load("VW_COST_BY_SERVICE", start, end, basis="Metered")    # hourly meter, before rebate
+    bill = load("VW_BILLED_VS_USED", start, end)                         # Snowflake's daily billing table
+    r = {"start": start, "end": end, "basis": f.basis, "rate": f.rate, "rate_from": f.rate_from,
+         "shown": num(shown, "TOTAL_CREDITS"), "metered": num(metered, "TOTAL_CREDITS"),
+         "used": num(bill, "CREDITS_USED"), "rebate": num(bill, "CLOUD_SERVICES_ADJUSTMENT"),
+         "billed": num(bill, "CREDITS_BILLED"), "has_bill": not bill.empty, "currency": None, "lines": None}
+    cur = currency_by_type(start, end)
+    if cur is not None and not cur.empty:
+        cur = cur.assign(USAGE=pd.to_numeric(cur["USAGE"], errors="coerce").fillna(0),
+                         AMOUNT=pd.to_numeric(cur["AMOUNT"], errors="coerce").fillna(0))
+        r["currency"] = txt(cur["CURRENCY"].dropna().iloc[0], f.currency) if cur["CURRENCY"].notna().any() else f.currency
+        comp = cur[cur["RATING_TYPE"].astype(str).str.lower().eq("compute")]
+        r["sf_compute_amount"] = float(comp["AMOUNT"].sum())
+        r["sf_compute_credits"] = float(comp["USAGE"].sum())
+        r["sf_total"] = float(cur["AMOUNT"].sum())
+        r["lines"] = (cur.groupby(cur["USAGE_TYPE"].astype(str).str.lower(), as_index=False)[["USAGE", "AMOUNT"]].sum()
+                      .sort_values("AMOUNT", ascending=False))
+        r["sf_other"] = r["sf_total"] - r["sf_compute_amount"]
+    # per day, for finding where a gap sits
+    days = pd.DataFrame({"USAGE_DATE": pd.date_range(start, end, freq="D")})
+    def per_day(df, col, name):
+        if df.empty or col not in df.columns:
+            return pd.DataFrame({"USAGE_DATE": [], name: []})
+        return df.assign(USAGE_DATE=pd.to_datetime(df["USAGE_DATE"])).groupby("USAGE_DATE", as_index=False)[col].sum().rename(columns={col: name})
+    daily = days
+    for df, col, name in ((shown, "TOTAL_CREDITS", "Shown"), (metered, "TOTAL_CREDITS", "Metered"),
+                          (bill, "CREDITS_USED", "Used"), (bill, "CREDITS_BILLED", "Billed")):
+        daily = daily.merge(per_day(df, col, name), on="USAGE_DATE", how="left")
+    r["daily"] = daily
+    return r
+
+
+def _pct(a, b):
+    return abs(a - b) / abs(b) if b else (0.0 if not a else 1.0)
+
+
+def trust_checks(f, start, end, r=None):
+    """Every check returns (check, status, result, why it matters). Status: Pass / Warn / Fail / Skipped."""
+    r = r or reconcile(f, start, end)
+    out = []
+    # 1. Two independent meters agree on credits used
+    if r["has_bill"] and r["metered"]:
+        d = _pct(r["metered"], r["used"])
+        out.append(("Hourly and daily meters agree", "Pass" if d <= RECON_TOLERANCE else "Warn" if d <= CHECK_TOLERANCE else "Fail",
+                    f"{r['metered']:,.2f} vs {r['used']:,.2f} credits ({d * 100:.2f}% apart)",
+                    "METERING_HISTORY (hourly) and METERING_DAILY_HISTORY (billing) are separate Snowflake tables. "
+                    "If they disagree, days are being cut in a non-UTC time zone or a view filters rows."))
+    else:
+        out.append(("Hourly and daily meters agree", "Skipped", "VW_BILLED_VS_USED not readable", "Needs the billed-vs-used view."))
+    # 2. What the pages show is the billed figure (or clearly labelled metered)
+    if r["has_bill"]:
+        target = r["billed"] if f.basis == "Billed" else r["used"]
+        d = _pct(r["shown"], target)
+        out.append((f"Pages show {f.basis.lower()} credits", "Pass" if d <= RECON_TOLERANCE else "Fail",
+                    f"{r['shown']:,.2f} shown vs {target:,.2f} {f.basis.lower()} ({d * 100:.2f}% apart)",
+                    "Headline spend must equal Snowflake's billing table for the same UTC days."))
+    # 3. Money matches Snowflake's own charge for compute
+    if r.get("sf_compute_amount") is not None and r["sf_compute_amount"]:
+        ours = r["billed"] * f.rate
+        d = _pct(ours, r["sf_compute_amount"])
+        out.append(("Money matches Snowflake's charge", "Pass" if d <= CHECK_TOLERANCE else "Warn" if d <= .03 else "Fail",
+                    f"{f.sym}{ours:,.2f} vs {f.sym}{r['sf_compute_amount']:,.2f} for compute ({d * 100:.2f}% apart)",
+                    "Billed credits × the price per credit, against USAGE_IN_CURRENCY_DAILY. "
+                    "Services priced differently per credit show up here."))
+    else:
+        out.append(("Money matches Snowflake's charge", "Skipped", "ORGANIZATION_USAGE not readable",
+                    "Grant SNOWFLAKE.ORGANIZATION_BILLING_VIEWER to check money against the bill."))
+    # 4. Price per credit is a real contract price
+    real = f.rate_from in ("contract rate sheet", "billed usage", "set by you")
+    out.append(("Price per credit is your real price", "Pass" if real else "Warn",
+                f"{f.sym}{f.rate:,.2f} · {f.rate_from}",
+                "A list price can differ from your contract by 10–40%. It is the most common reason money totals differ."))
+    # 5. No missing days
+    shown_days = load("VW_COST_BY_SERVICE", start, end)
+    if not shown_days.empty:
+        have = set(pd.to_datetime(shown_days["USAGE_DATE"]).dt.normalize())
+        expect = set(pd.date_range(start, min(end, today_utc() - timedelta(days=1)), freq="D"))
+        missing = sorted(expect - have)
+        out.append(("No missing days", "Pass" if not missing else "Fail",
+                    "Every day present" if not missing else f"{len(missing)} missing, e.g. {missing[0]:%d %b}",
+                    "A missing day silently lowers every total and average."))
+        # 6. No double-counted rows
+        dup = int(shown_days.duplicated(["USAGE_DATE", "SERVICE_TYPE"]).sum()) if "SERVICE_TYPE" in shown_days else 0
+        out.append(("No double-counted rows", "Pass" if dup == 0 else "Fail",
+                    "One row per service per day" if dup == 0 else f"{dup} duplicate service-days",
+                    "A join that fans out counts the same credits twice."))
+        # 7. Nothing negative or in the future
+        neg = int((pd.to_numeric(shown_days["TOTAL_CREDITS"], errors="coerce") < -0.01).sum())
+        fut = int((pd.to_datetime(shown_days["USAGE_DATE"]) > pd.Timestamp(today_utc())).sum())
+        out.append(("No negative or future values", "Pass" if neg == 0 and fut == 0 else "Fail",
+                    "None found" if neg == 0 and fut == 0 else f"{neg} negative, {fut} future",
+                    "Negative credits only exist as the rebate; future dates mean a time-zone shift."))
+    # 8. Warehouses add up to warehouse metering
+    wh = load("VW_WAREHOUSE_DAILY", start, end)
+    met = load("VW_COST_BY_SERVICE", start, end, basis="Metered")
+    if not wh.empty and not met.empty:
+        a = num(wh, "CREDITS_USED")
+        b = float(pd.to_numeric(met.loc[met["SERVICE_TYPE"].astype(str).str.upper().eq("WAREHOUSE_METERING"), "TOTAL_CREDITS"],
+                                errors="coerce").sum())
+        if b:
+            d = _pct(a, b)
+            out.append(("Warehouses add up", "Pass" if d <= CHECK_TOLERANCE else "Warn" if d <= .03 else "Fail",
+                        f"{a:,.2f} across warehouses vs {b:,.2f} warehouse metering ({d * 100:.2f}% apart)",
+                        "The Warehouses page and the Overview must tell the same story."))
+    # 9. Freshness
+    if r["has_bill"]:
+        last = pd.to_datetime(r["daily"].dropna(subset=["Used"])["USAGE_DATE"]).max() if r["daily"]["Used"].notna().any() else None
+        lag = (pd.Timestamp(today_utc()) - last).days if last is not None and pd.notna(last) else None
+        out.append(("Data is current", "Pass" if lag is not None and lag <= 1 else "Warn",
+                    f"Billing data through {last:%d %b} ({lag} day{'s' if lag != 1 else ''} ago)" if lag is not None else "No billing rows",
+                    "ACCOUNT_USAGE lags 45 minutes to 3 hours; more than a day behind means a stuck view or task."))
+    # 10. Days are cut in UTC
+    tz = _session_timezone(session_context()[1], backend())
+    out.append(("Days are cut in UTC", "Pass" if tz and tz.upper() in ("UTC", "ETC/UTC", "GMT") else "Warn" if tz else "Skipped",
+                f"Session time zone {tz}" if tz else "Could not read the session time zone",
+                "Snowflake bills by UTC day. Any other zone moves credits across day and period edges."))
+    return out
+
+
+def trust_summary(f, start, end):
+    """(passed, total, worst status) for a compact badge. Cheap: every read is already cached."""
+    try:
+        res = [c for c in trust_checks(f, start, end) if c[1] != "Skipped"]
+    except Exception:
+        return None
+    if not res:
+        return None
+    worst = "Fail" if any(c[1] == "Fail" for c in res) else "Warn" if any(c[1] == "Warn" for c in res) else "Pass"
+    return sum(c[1] == "Pass" for c in res), len(res), worst
+
+
+def trust_chip(f, start, end):
+    s = trust_summary(f, start, end)
+    if not s:
+        return ""
+    passed, total, worst = s
+    color = {"Pass": STATUS["good"], "Warn": STATUS["warning"], "Fail": STATUS["critical"]}[worst]
+    label = {"Pass": "Matches Snowflake billing", "Warn": "Check accuracy notes", "Fail": "Accuracy check failed"}[worst]
+    return (f"<span class='ci-chip' title='Data health → Accuracy'><span class='ci-dot' style='background:{color};margin-right:0'></span>"
+            f"<b>{label}</b> · {passed}/{total} checks</span>")
+
+
+STATUS_ICON = {"Pass": "✅", "Warn": "⚠️", "Fail": "❌", "Skipped": "➖"}
+
+
+def accuracy_section(f):
+    """Data health: reconcile any date range with Snowflake's bill, then the trust checks."""
+    t = today_utc()
+    default = (max(f.start, t - timedelta(days=399)), min(f.end, t - timedelta(days=1)))
+    with card("Reconcile with Snowflake billing",
+              "Pick the same UTC dates you see in Snowsight (Admin → Cost management). Every step is a Snowflake table."):
+        a, b = st.columns([1.3, 2], vertical_alignment="bottom")
+        rng = a.date_input("Dates (UTC, inclusive)", value=default, max_value=t, key="recon_range")
+        if not isinstance(rng, (tuple, list)) or len(rng) != 2:
+            st.caption("Pick a start and an end date.")
+            return
+        s, e = rng
+        b.caption("Snowsight ranges usually end yesterday and can cover the whole organization; this is this account only.")
+        r = reconcile(f, s, e)
+        if not r["has_bill"]:
+            st.warning("VW_BILLED_VS_USED returned nothing, so there is no billing table to reconcile against.")
+            return
+        sym = f.sym
+        rows = [("Credits used (Snowflake daily billing table)", f"{r['used']:,.2f} cr", "", "METERING_DAILY_HISTORY.CREDITS_USED"),
+                ("Cloud-services rebate", f"{r['rebate']:,.2f} cr", "", "Cloud services up to 10% of daily compute are free"),
+                ("Credits billed", f"{r['billed']:,.2f} cr", "", "What the invoice charges for"),
+                (f"× price per credit ({r['rate_from']})", f"{sym}{r['rate']:,.2f}", "", ""),
+                ("= Compute in money, as the dashboard shows it", f"{sym}{r['billed'] * r['rate']:,.2f}", "", "")]
+        if r.get("lines") is not None:
+            diff = r["sf_compute_amount"] - r["billed"] * r["rate"]
+            rows += [("Snowflake's charge for compute", f"{sym}{r['sf_compute_amount']:,.2f}",
+                      f"{'+' if diff >= 0 else '−'}{sym}{abs(diff):,.2f}", "USAGE_IN_CURRENCY_DAILY, compute lines"),
+                     ("+ storage, data transfer and other", f"{sym}{r['sf_other']:,.2f}", "", "Not credits, so never in credit totals"),
+                     ("= Snowflake's total for these dates", f"{sym}{r['sf_total']:,.2f}", "", "Should match Snowsight's cost page")]
+        else:
+            rows += [("Snowflake's own money figures", "Not readable", "",
+                      "Grant SNOWFLAKE.ORGANIZATION_BILLING_VIEWER to compare money line by line")]
+        table(pd.DataFrame(rows, columns=["Step", "Amount", "Gap", "Source"]), height=420)
+        gap = r["shown"] - (r["billed"] if f.basis == "Billed" else r["used"])
+        ok = _pct(r["shown"], r["billed"] if f.basis == "Billed" else r["used"]) <= RECON_TOLERANCE
+        md(st, f"<div class='ci-note' style='margin-top:6px'><span class='ci-dot' style='background:"
+               f"{STATUS['good'] if ok else STATUS['critical']}'></span>The pages show <b>{r['shown']:,.2f} cr</b> "
+               f"({f.basis.lower()} basis) for these dates: "
+               f"{'equal to Snowflake’s ' + ('billed' if f.basis == 'Billed' else 'used') + ' credits' if ok else f'{gap:+,.2f} cr away from Snowflake’s figure'}. "
+               f"Before the rebate (the old basis) it would read {r['metered']:,.2f} cr.</div>", unsafe_allow_html=True)
+        with st.expander("Day by day"):
+            d = r["daily"].copy()
+            d["Gap"] = d["Shown"] - (d["Billed"] if f.basis == "Billed" else d["Used"])
+            table(d.sort_values("USAGE_DATE", ascending=False),
+                  {"USAGE_DATE": st.column_config.DateColumn("Day (UTC)", format="DD MMM YYYY"),
+                   **{c: st.column_config.NumberColumn(c, format="%.2f") for c in ("Shown", "Metered", "Used", "Billed", "Gap")}},
+                  height=380)
+            st.caption("Shown = what the pages use. Metered = hourly meter before the rebate. "
+                       "Used / Billed = Snowflake's daily billing table. The newest day can differ until metering closes.")
+    with card("Trust checks", "Run on every load against Snowflake's own tables, for the dates above"):
+        checks = trust_checks(f, s, e, r)
+        df = pd.DataFrame(checks, columns=["Check", "Status", "Result", "Why it matters"])
+        df.insert(0, " ", df["Status"].map(STATUS_ICON))
+        table(df, height=460)
+        bad = [c for c in checks if c[1] in ("Fail", "Warn")]
+        if bad:
+            st.caption("Fix what is flagged, then press Clear cache and reload. "
+                       "reconcile_with_snowsight.sql runs the same comparison in a worksheet.")
 
 
 # =============================================================================
@@ -4402,7 +4704,15 @@ def account_chips(f=None):
         bits.append(f"<span class='ci-chip'><b>{html.escape(p['contract'])}</b>{extra}</span>")
     src = {"contract rate sheet": "contract rate", "billed usage": "billed rate", "list price": "list price",
            "set by you": "set by you"}.get(f.rate_from, f.rate_from)
-    bits.append(f"<span class='ci-chip'><b>{f.sym}{f.rate:,.2f}</b> per credit · {html.escape(str(src))}</span>")
+    if f.rate_from in ("contract rate sheet", "billed usage", "set by you"):
+        bits.append(f"<span class='ci-chip'><b>{f.sym}{f.rate:,.2f}</b> per credit · {html.escape(str(src))}</span>")
+    else:  # an estimated price is the most common reason money differs from the bill: say so
+        bits.append(f"<span class='ci-chip' style='border-color:#efd9a7;background:#fffaf0' title='Your contract price "
+                    f"could not be read, so money uses a list price. Set it under Options, or grant ORGANIZATION_USAGE "
+                    f"access (Data health).'><span class='ci-dot' style='background:{STATUS['warning']};margin-right:0'></span>"
+                    f"<b>{f.sym}{f.rate:,.2f}</b> per credit · estimated ({html.escape(str(src))})</span>")
+    bits.append(f"<span class='ci-chip' title='Billed = after the daily cloud-services rebate (matches the invoice). "
+                f"Metered = before it. Change under Options.'><b>{f.basis}</b> credits</span>")
     if p.get("region"):
         bits.append(f"<span class='ci-chip'>{html.escape(str(p['region']).split('.')[-1])}</span>")
     return "".join(bits)
@@ -4415,6 +4725,7 @@ def top_bar(title):
     st.session_state.setdefault("f_compare", True)
     st.session_state.setdefault("f_unit", "Credits")
     st.session_state.setdefault("f_rate_mode", "Auto")
+    st.session_state.setdefault("f_basis", "Billed")
     md(st, f"<div class='ci-title'>{title}</div><div class='ci-sub'>{subtitle}</div>", unsafe_allow_html=True)
     f0 = Filters()
     c1, c2, c3 = st.columns([5.2, 1.25, 1.05], vertical_alignment="center")
@@ -4434,6 +4745,10 @@ def top_bar(title):
             st.date_input("Custom period", key="f_custom", max_value=today_utc(),
                           on_change=lambda: st.session_state.update(f_period="Custom"),
                           help="Picking dates switches the period to Custom.")
+            st.segmented_control("Spend basis", ["Billed", "Metered"], key="f_basis",
+                                 on_change=_keep_choice, args=("f_basis", "Billed"),
+                                 help="Billed: after the daily cloud-services rebate, as on your invoice and in Snowsight. "
+                                      "Metered: credits used before the rebate.")
             st.segmented_control("Credit price", ["Auto", "Manual"], key="f_rate_mode",
                                  on_change=_keep_choice, args=("f_rate_mode", "Auto"),
                                  help="Auto reads your contract rate from Snowflake. Manual lets you type one.")
@@ -4451,7 +4766,8 @@ def top_bar(title):
             bits.append(f"compared with {f.prev_text}")
     line = " · ".join(bits)
     md(st, f"<div style='display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;margin-top:2px'>"
-           f"<span class='ci-note'>{html.escape(line)}</span><span>{account_chips(f)}</span></div>",
+           f"<span class='ci-note'>{html.escape(line)}</span><span>{account_chips(f)}"
+           f"{trust_chip(f, f.start, min(f.end, today_utc() - timedelta(days=1))) if title == 'Overview' else ''}</span></div>",
        unsafe_allow_html=True)
     _write_url()
     st.divider()

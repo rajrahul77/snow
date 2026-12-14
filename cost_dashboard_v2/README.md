@@ -8,6 +8,7 @@ Redesign of `streamlitcode` (v1) for Streamlit in Snowflake, container runtime.
 | `.streamlit/config.toml` | Theme (steel-blue accent), turns off Streamlit "magic", minimal toolbar. |
 | `requirements.txt` | Pins Streamlit 1.50 (tested). v2 needs 1.45 or later. |
 | `ai_spend/ai_spend_views.sql` | The AI spend view layer (69 `VW_AI_*` views, materialized tables and a refresh task) that the AI / Cortex page reads. See `ai_spend/README.md`. |
+| `reconcile_with_snowsight.sql` | Read-only worksheet script: explains, step by step, any gap between the dashboard and Snowsight's cost pages for the dates you pick. |
 | `cost_analytics_patch.sql` | Fixes four views in `ECOMMERCE_DEV.COST_ANALYTICS` (same names and columns), an optional scheduled forecast, a `FINOPS_VIEWER` role and optional daily snapshot tables. |
 
 ## Deploy
@@ -18,6 +19,12 @@ Redesign of `streamlitcode` (v1) for Streamlit in Snowflake, container runtime.
 4. Open **Data health → Check every source**. Every view should show OK or Snapshot.
 5. Optional, for exact prices: grant the app owner's role `SNOWFLAKE.ORGANIZATION_BILLING_VIEWER` and `SNOWFLAKE.ORGANIZATION_ACCOUNTS_VIEWER` (commented lines in part 6 of the patch). Data health → Account & pricing shows what was detected and from where.
 6. Optional, for big accounts: resume the snapshot task (part 7). The app switches to the snapshot tables by itself while they are fresh.
+
+## Accuracy: matching Snowflake's bill
+
+Spend is shown as **billed credits** (after the daily cloud-services rebate, from `METERING_DAILY_HISTORY`), cut into **UTC days** (the app sets `TIMEZONE = 'UTC'` on its session), which is how Snowflake invoices. Options → Spend basis → Metered shows credits before the rebate.
+
+Data health → **Reconcile with Snowflake billing** walks any date range from credits used → rebate → credits billed → × price → + storage and transfer = Snowflake's total, with the gap at each step. **Trust checks** run against Snowflake's own tables: the hourly and daily meters agree, pages show billed credits, money matches `USAGE_IN_CURRENCY_DAILY`, the price is a real contract price, no missing days, no double-counted rows, nothing negative or in the future, warehouses add up, data is current, days are UTC. Overview shows the result as a badge.
 
 ## Account type and price per credit
 

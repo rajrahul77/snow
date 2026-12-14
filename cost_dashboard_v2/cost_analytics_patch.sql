@@ -172,6 +172,7 @@ GROUP BY 1;
 CREATE OR REPLACE TASK REFRESH_SPEND_FORECAST
     WAREHOUSE = SNOWFLAKE_LEARNING_WH
     SCHEDULE = 'USING CRON 30 6 * * * UTC'
+    TIMEZONE = 'UTC'
 AS
 EXECUTE IMMEDIATE $$
 BEGIN
@@ -249,11 +250,45 @@ $$;
 CREATE OR REPLACE TASK REFRESH_COST_SNAPSHOTS_DAILY
     WAREHOUSE = SNOWFLAKE_LEARNING_WH
     SCHEDULE = 'USING CRON 0 7 * * * UTC'
+    TIMEZONE = 'UTC'          -- the views cut days in the session time zone; bill days are UTC
 AS CALL ECOMMERCE_DEV.COST_ANALYTICS.REFRESH_COST_SNAPSHOTS();
 -- ALTER TASK REFRESH_COST_SNAPSHOTS_DAILY RESUME;   -- uncomment when you want it
 -- GRANT USAGE ON SCHEMA ECOMMERCE_DEV.COST_ANALYTICS_SNAPSHOT TO ROLE FINOPS_VIEWER;
 -- GRANT SELECT ON ALL TABLES IN SCHEMA ECOMMERCE_DEV.COST_ANALYTICS_SNAPSHOT TO ROLE FINOPS_VIEWER;
 -- GRANT SELECT ON FUTURE TABLES IN SCHEMA ECOMMERCE_DEV.COST_ANALYTICS_SNAPSHOT TO ROLE FINOPS_VIEWER;
+
+-- ----------------------------------------------------------------------------
+-- 8. ACCURACY (v2.5) - make every figure line up with Snowflake's bill
+-- ----------------------------------------------------------------------------
+-- Why the old totals ran higher than Snowsight:
+--   a) VW_COST_BY_SERVICE summed credits BEFORE the daily cloud-services rebate.
+--      The app (v2.5) now shows billed credits from VW_BILLED_VS_USED
+--      (METERING_DAILY_HISTORY) by default; "Metered" is still an option.
+--   b) 51 views cut days with DATE_TRUNC('day', <timestamp>) in the SESSION time
+--      zone; Snowflake bills by UTC day. The app now sets TIMEZONE = 'UTC' on its
+--      session, and the two tasks above run in UTC. Anyone querying the views
+--      directly should do the same:  ALTER SESSION SET TIMEZONE = 'UTC';
+--   c) Money used a list price when the contract rate was unreadable (see part 6).
+--
+-- VW_COST_BY_SERVICE itself: same columns, days cut in UTC whatever the session,
+-- no per-row rounding. It stays on the hourly meter on purpose: the app checks it
+-- against the daily billing table, and two independent meters agreeing is the proof.
+CREATE OR REPLACE VIEW ECOMMERCE_DEV.COST_ANALYTICS.VW_COST_BY_SERVICE (
+    SERVICE_TYPE, USAGE_DATE, TOTAL_CREDITS, PCT_OF_DAILY_TOTAL
+) COPY GRANTS AS
+SELECT
+    service_type,
+    TO_DATE(CONVERT_TIMEZONE('UTC', start_time)) AS usage_date,
+    SUM(credits_used) AS total_credits,
+    ROUND(DIV0(SUM(credits_used),
+               SUM(SUM(credits_used)) OVER (PARTITION BY TO_DATE(CONVERT_TIMEZONE('UTC', start_time)))) * 100, 1)
+        AS pct_of_daily_total
+FROM SNOWFLAKE.ACCOUNT_USAGE.METERING_HISTORY
+WHERE start_time >= DATEADD(DAY, -400, CURRENT_DATE())
+GROUP BY 1, 2;
+
+-- Optional, account-wide (affects every user's default; agree with your admins first):
+-- ALTER ACCOUNT SET TIMEZONE = 'UTC';
 
 -- ----------------------------------------------------------------------------
 -- Not changed here, but please review: ATACCAMA_NO_MFA, POWERBI_NO_MFA and
